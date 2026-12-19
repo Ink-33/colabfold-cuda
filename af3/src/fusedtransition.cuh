@@ -849,6 +849,21 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
                                const half* W1, const half* W2, const float* b1 = nullptr, const float* b2 = nullptr) {
   if (!fusedTransitionFits(rows, C, I)) return false;
   if (C == 64) {
+    // a V100 (sm_70): the tensor-core substitution the C = 128 form below takes, on the one-stage kernel. C = 64
+    // (the extra MSA stack's transition) keeps its two-stage emulated path on every other device.
+    if constexpr (RELU) {
+      if (m8Runnable()) {
+        const size_t smem8 = (size_t)64 * (64 + 8) * 2 + (size_t)64 * 16 * 2 + (size_t)16 * 64 * 2;
+        WITH_PAIR_T(
+          const half* w1t8 = ftWeightsM8(W1, I, 64, 16, 16, I / 16, false);
+          const half* w2t8 = ftWeightsM8(W2, 64, 16, 16, 64, I / 16, true);
+          static LF_TLS bool attr8 = false;
+          if (!attr8) { smemAttr((fusedTransitionK8<64, 4, PT>), (int)smem8); attr8 = true; }
+          fusedTransitionK8<64, 4, PT><<<(unsigned)((rows + 63) / 64), 128, smem8, STREAM>>>(
+            x, lnScale, lnOffset, w1t8, w2t8, rows, I, b1, b2););
+        return true;
+      }
+    }
     fusedTransitionAt<4, RELU, 1, 16, 2, 64>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
     return true;
   }

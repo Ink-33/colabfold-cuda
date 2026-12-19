@@ -1695,6 +1695,52 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
   };
   if constexpr (WQ > 1) loadQ(0);
 #endif
+#if LF_M8N8K4
+  // a V100 (sm_70): Volta's own tensor core on 16 x 16 output blocks over four of k. The weight arrives in
+  // gridInTilesT's [n][k] layout, where the WQ quarters split the OUTPUT COLUMNS - 32 contiguous n a quarter, one
+  // contiguous copy - so each quarter accumulates over every k and A stays resident in Xs throughout, read WQ times.
+  if constexpr (PF) {
+    constexpr int QB = C / WQ / 16;
+    static_assert(C / WQ % 16 == 0 && QB * WQ * 2 == NT, "a quarter is whole 16-column blocks of the output");
+    const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int swb = (brow & (WD / 8 - 1)) << 3;
+    const half* ar = Xs + (warp * 16 + arow) * LDX;
+    const half* br = Ws + brow * WD;
+    float s4[4];
+#pragma unroll
+    for (int q = 0; q < WQ; ++q) {
+      if (q) __syncthreads();                  // every warp done with the quarter the one buffer holds
+      for (int t = (int)threadIdx.x; t < (C / WQ) * (WD / 8); t += NTH) {
+        int nq = t / (WD / 8), k8 = (t % (WD / 8)) * 8;
+        cpAsync16(Ws + (size_t)nq * WD + k8, Wout + (size_t)(q * (C / WQ) + nq) * WD + k8, true);
+      }
+      cpCommit(); cpWait<0>();
+      __syncthreads();
+      float d8[QB][8];
+#pragma unroll
+      for (int cb = 0; cb < QB; ++cb)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d8[cb][i] = 0.f;
+      // the whole of this quarter's columns over every k: A one 8-byte read a 4-k chunk, shared by the QB blocks
+#pragma unroll
+      for (int kb = 0; kb < WD / 4; ++kb) {
+        const uint2 aa = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+        const int o = 4 * kb ^ swb;
+#pragma unroll
+        for (int cb = 0; cb < QB; ++cb) {
+          const uint2 bb = *reinterpret_cast<const uint2*>(br + cb * 16 * WD + o);
+          mmaM8N8K4(d8[cb], aa.x, aa.y, bb.x, bb.y);
+        }
+      }
+#pragma unroll
+      for (int cb = 0; cb < QB; ++cb) {
+        m8Retile(d8[cb], 0, s4); for (int i = 0; i < 4; ++i) acc[2 * (q * QB + cb)][i] = s4[i];
+        m8Retile(d8[cb], 1, s4); for (int i = 0; i < 4; ++i) acc[2 * (q * QB + cb) + 1][i] = s4[i];
+      }
+    }
+  } else
+#endif
 #pragma unroll
   for (int q = 0; q < WQ; ++q) {
     if constexpr (WQ > 1) {        // this quarter's weight rows into the one buffer, every warp done with the last quarter's
@@ -2214,9 +2260,11 @@ void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* p
   constexpr int WD = C, R = 16 * WARPS;
   size_t smem = (size_t)WD / WQ * (C + 8) * 2 + (size_t)R * (WD + 8) * 2;
   WITH_PAIR_T(
+    // a Volta: the kernel reads this weight from gridInTilesT's [n][k] stage layout (once a weight, cached)
+    const half* WoutT = (m8Runnable() && std::is_same_v<PT, float>) ? gridInTilesT(Wout, WD, C, C, C) : Wout;
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridOutK<C, WD, WARPS, PT, WQ>), (int)smem); attr = true; }
-    gridOutK<C, WD, WARPS, PT, WQ><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(gathered, Wout, pair, n, q0, rows, tr, ob));
+    gridOutK<C, WD, WARPS, PT, WQ><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(gathered, WoutT, pair, n, q0, rows, tr, ob));
 }
 // a small pair, a 64-row block an SM: two warp sets (gridOutSK). false: not taken
 template <int C = 128>

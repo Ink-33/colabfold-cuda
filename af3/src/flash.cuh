@@ -503,6 +503,13 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       }
     }
   };
+#if LF_M8N8K4
+  // a V100 (sm_70) at D 16: the PV product's B fragment wants four KEYS of one dim, so V is staged transposed -
+  // [dim][key] with key contiguous, the 4-key group XOR the same one flashGrid2R's PV uses. sm_70 has no cp.async,
+  // so the launched form is the register-staged one; this leaves every other arch untouched.
+  constexpr bool VT16 = D == 16 && REG;
+  auto vtOffH = [](int dim, int key) { return dim * BK + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
+#endif
   auto storeR = [&]() {
     if constexpr (REG) {
       half *K = Kst(0), *V = Vst(0), *B = Bst(0);
@@ -510,6 +517,15 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       for (int k = 0; k < KV_PER; ++k) {
         if ((kvMeta[k] >> 16) >= 0x7FFF) continue;
         *reinterpret_cast<uint4*>(K + (kvMeta[k] & 0xFFFF)) = kr[k][0];
+#if LF_M8N8K4
+        if constexpr (VT16) {
+          // eight channels of one key, scattered: with KV_PER 1 that is eight 2-byte stores a thread a tile
+          const int key = (kvMeta[k] >> 16), c0 = (kvMeta[k] & 0xFFFF) - key * LDK;
+          const half* s8 = reinterpret_cast<const half*>(&kr[k][1]);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) V[vtOffH(c0 + i, key)] = s8[i];
+        } else
+#endif
         *reinterpret_cast<uint4*>(V + (kvMeta[k] & 0xFFFF)) = kr[k][1];
       }
 #pragma unroll
@@ -534,7 +550,30 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     int e = ks * 16 + tig * 2;
     qa[ks][0] = q2(i0, e); qa[ks][1] = q2(i1, e); qa[ks][2] = q2(i0, e + 8); qa[ks][3] = q2(i1, e + 8);
   }
+#if LF_M8N8K4
+  // a V100 (sm_70): Q on m8n8k4's own A grid - 2 registers a 4-k chunk, four of them covering D 16. Which
+  // register of which lane a thread needs is decided by the DESTINATION's row, so it must be picked from
+  // compile-time shuffles: a shuffle carrying the source lane's own choice hands back the wrong element.
+  // Q does not depend on the key block, so this happens once a launch.
+  uint32_t qm8[D == 16 ? D / 4 : 1][2] = {};
+  if constexpr (D == 16) {
+    const int mrb = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
+    const uint32_t p4[4] = {qa[0][0], qa[0][1], qa[0][2], qa[0][3]};
+#pragma unroll
+    for (int kb = 0; kb < D / 4; ++kb) {
+      const int r = (kb >> 1) * 2, ta = (2 * kb) & 3, tb = (ta + 1) & 3;
+      uint32_t lo = __shfl_sync(~0u, p4[r], Lb | ta), hi = __shfl_sync(~0u, p4[r + 1], Lb | ta);
+      qm8[kb][0] = mrb ? hi : lo;
+      lo = __shfl_sync(~0u, p4[r], Lb | tb); hi = __shfl_sync(~0u, p4[r + 1], Lb | tb);
+      qm8[kb][1] = mrb ? hi : lo;
+    }
+  }
+#endif
   float o[D / 8][4] = {};
+#if LF_M8N8K4
+  float o8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};   // the m8n8k4 grid, retiled into o once at the end
+  float sOwn = 0.f;                                          // P's row sum in f32, off the A fragments
+#endif
   float m0 = -INFINITY, m1 = -INFINITY, lsum0 = 0.f, lsum2 = 0.f;
   for (int tile = 0; tile < tiles; ++tile) {
     int st = REG ? 0 : tile & 1;
@@ -593,6 +632,27 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
             }
             sv[nt + s][0] = u.x; sv[nt + s][1] = u.y; sv[nt + s][2] = v.x; sv[nt + s][3] = v.y;
           }
+#if LF_M8N8K4
+          if constexpr (D == 16) {
+            // four m8n8k4 cover D 16 (four of k each) for 16 queries x 16 keys; m8Retile then puts the 16x16 grid
+            // onto sv's two 8-key accumulators. The bias and the last tile's mask are already in sv, in f32, so
+            // the product is ADDED to them - flashGrid2R's QK form, and the same one arithmetic difference.
+            const int bcol = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+            float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int kb = 0; kb < D / 4; ++kb) {
+              const uint2 bb = *reinterpret_cast<const uint2*>(K + fa2Kv<D>(nt * 8 + bcol, 4 * kb));
+              mmaM8N8K4(d8, qm8[kb][0], qm8[kb][1], bb.x, bb.y);
+            }
+            float s4[4];
+            m8Retile(d8, 0, s4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sv[nt][i] += s4[i];
+            m8Retile(d8, 1, s4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sv[nt + 1][i] += s4[i];
+          } else
+#endif
 #pragma unroll
           for (int s = 0; s < 2; ++s) {
 #pragma unroll
@@ -636,8 +696,28 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
         n0 = fmaxf(m0, t0); n1 = fmaxf(m1, t1);
         float c0 = exp2f(m0 - n0), c1 = exp2f(m1 - n1);
         m0 = n0; m1 = n1;
+#if LF_M8N8K4
+        if constexpr (VT16) {
+          // the m8n8k4 accumulator's rows are 8 rb + (lane&1) + (i&2) + 4 hi: a lane's eight are two rows, r0 and
+          // r0 + 2, where c0 / c1 belong to the m16n8k8 layout's rows g and g + 8. Each row's factor therefore comes
+          // back from its own quad - both candidates shuffled unconditionally, the destination's rb selecting, as
+          // flashGrid2R's PV does.
+          const int rb2 = (lane >> 2) & 1, r0 = 8 * rb2 + (lane & 1) + 4 * (lane >> 4);
+          const int q0 = 4 * (r0 & 7), q1 = 4 * ((r0 + 2) & 7);
+          const float e0 = __shfl_sync(~0u, c0, q0), e1 = __shfl_sync(~0u, c1, q0);
+          const float h0 = __shfl_sync(~0u, c0, q1), h1 = __shfl_sync(~0u, c1, q1);
+          const float f0 = rb2 ? e1 : e0, f2 = rb2 ? h1 : h0;
+          const int ra = 8 * rb2 + (lane & 3) + 4 * (lane >> 4), qa2 = 4 * (ra & 7);
+          const float k0 = __shfl_sync(~0u, c0, qa2), k1 = __shfl_sync(~0u, c1, qa2);
+          sOwn *= rb2 ? k1 : k0;
+          o8[0] *= f0; o8[1] *= f0; o8[4] *= f0; o8[5] *= f0;
+          o8[2] *= f2; o8[3] *= f2; o8[6] *= f2; o8[7] *= f2;
+        } else
+#endif
+        {
 #pragma unroll
-        for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
+          for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
+        }
         lsum0 *= c0; lsum2 *= c1;
       }
       // P = 2^(S - max), two at a time in f16 (ex2.approx.f16x2: the result is already the packed A
@@ -646,6 +726,34 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       // cycles, so the SFU is as busy as the tensor pipe, ~40% each; dev/af2.md, the SASS
       // experiment); its row sums on the tensor cores (P . ones), accumulated in f32 like O
 #pragma unroll
+#if LF_M8N8K4
+      if constexpr (VT16) {
+        // P V on Volta's own tensor core: 16 queries x 16 keys x 16 dims, four keys an instruction. A comes from the
+        // scores' registers by shuffle, B out of the transposed V as one 8-byte read a fragment, and no ldmatrix
+        // either side. The row sums fall out of the same A registers in f32, replacing the emulated ones-row MMA.
+        const int rb2 = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
+        const int dcol = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+        for (int t = 0; t < BK / 16; ++t) {
+          uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
+                             ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
+                             ex2h2(pack2(sv[2 * t + 1][2] - n1, sv[2 * t + 1][3] - n1)) };
+          float srow = 0.f;
+#pragma unroll
+          for (int kb = 0; kb < 4; ++kb) {
+            const int r = (kb >> 1) * 2, ta = (2 * kb) & 3, tb = (ta + 1) & 3;
+            uint32_t lo = __shfl_sync(~0u, pa[r], Lb | ta), hi = __shfl_sync(~0u, pa[r + 1], Lb | ta);
+            const uint32_t A0 = rb2 ? hi : lo;
+            lo = __shfl_sync(~0u, pa[r], Lb | tb); hi = __shfl_sync(~0u, pa[r + 1], Lb | tb);
+            const uint32_t A1 = rb2 ? hi : lo;
+            const float2 x = __half22float2(asH2(A0)), y = __half22float2(asH2(A1));
+            srow += (x.x + x.y) + (y.x + y.y);
+            const uint2 bb = *reinterpret_cast<const uint2*>(V + vtOffH(dcol, 16 * t + 4 * kb));
+            mmaM8N8K4(o8, A0, A1, bb.x, bb.y);
+          }
+          sOwn += srow;
+        }
+      } else
+#endif
       for (int t = 0; t < BK / 16; ++t) {
         uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
                            ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
@@ -669,6 +777,14 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     }
   }
   if (!warpLive) return;
+#if LF_M8N8K4
+  if constexpr (VT16) {
+    m8Retile(o8, 0, o[0]);                       // dims 0-7
+    m8Retile(o8, 1, o[1]);                       // dims 8-15
+    lsum0 = __shfl_sync(~0u, sOwn, 16 * ((g >> 2) & 1) + (g & 3));
+    lsum2 = __shfl_sync(~0u, sOwn, 16 * ((g >> 2) & 1) + 4 + (g & 3));
+  }
+#endif
   float inv0 = 1.f / lsum0, inv1 = 1.f / lsum2;
   if constexpr (GATE_SM) {
     cpWait<0>();
@@ -2193,7 +2309,17 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
 template <int D, int WARPS, int BK = FA_BK>
 void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                      int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
-  if (flashRegStaged()) flashGridHalfRun<D, WARPS, BK, true>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+  if (flashRegStaged()) {
+    // __launch_bounds__ is architecture-agnostic: a bound added for Volta's m8 phase would cap an A100's registers
+    // just the same, on a card where none of that phase runs. So the third block an SM is asked for only where the
+    // m8 phase is actually taken (m8Runnable()), and every other card keeps the bound it shipped with. The one cost
+    // is that both instantiations exist on every architecture; the bound-1 one is the only one reachable off Volta.
+    if constexpr (D == 16) {
+      if (m8Runnable()) flashGridHalfRun<D, WARPS, BK, true, 3>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+      else flashGridHalfRun<D, WARPS, BK, true, 1>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+    } else
+      flashGridHalfRun<D, WARPS, BK, true>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+  }
   else flashGridHalfRun<D, WARPS, BK, false>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
 }
 template <int D>
