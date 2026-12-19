@@ -1872,18 +1872,64 @@ slabs are the 128-channel bf16 one's size), and one product buffer where two do 
 next sub-GB buffer. With everything forced (the since-removed `--big`), 5CAJ self-templated is 0.000 A from one GPU on 2 and 3
 ranks. (`--out=/dev/null` for such runs: a 13K fold's `_confidences.json` is 2.2 GB.)
 
-### A V100 (sm_70): correct, through emulated tensor-core helpers (2026-10-10)
+### A V100 (sm_70): its own tensor core, and the helpers' ABI (2026-12-19)
 
 Volta has no m16n8k8/k16 MMA, no `ldmatrix`, no `tanh.approx` and no f16 `ex2`, which every fused kernel here is
-written on. Below `__CUDA_ARCH__` 750 flash.cuh computes the MMA from the fragments by warp shuffles and loads
-`ldmatrix`'s registers by shuffled addresses (both `__noinline__`: inlined into the unrolled kernels, cicc ran past
-35 minutes; called, the build is 5.4). Checked on the A100 by building `--archs=70` (the compute_70 PTX
-the driver compiles here - a V100 itself runs its own SASS, no JIT) and running with `--emulate-cc=70
---smem-limit=98304` (both removed in 6809482), which made every host-side choice a V100's (`ccOf` in common.cuh): 5CAJ self-templated
-0.171 A against the crystal, 0.009 A from the native fold; 6MRR 0.165 A from it. 🔴 It is SLOW: that trunk is 10.7 s
-against 0.47 on the same card, 80% in flashGrid2R, fusedTransitionK, triInK and gridInK - a V100 would want m8n8k4
-helpers (its own tensor-core instruction) or cuBLAS paths in place of those four. AF2 and ESMFold2 share the helpers
-and have not been built for sm_70.
+written on. The first form of this file's answer was software: below `__CUDA_ARCH__` 750 flash.cuh computed the MMA
+from the fragments by warp shuffles and loaded `ldmatrix`'s registers by shuffled addresses, both `__noinline__`
+(inlined into the unrolled kernels, cicc ran past 35 minutes). Measured on a real V100-PCIE-32GB (driver 550.163.01,
+CUDA 12.4) it was: 5CAJ 261 aa 40,050 ms a fold and 6MRR 68 aa 1,534 ms - and **the tensor core was not the first
+thing wrong with it**.
+
+🔴 **THE HELPERS TOOK THE ACCUMULATOR THROUGH A `float*`, AND THAT WAS LOCAL MEMORY.** A `__noinline__` function with
+a `float* d` parameter makes every caller's accumulator an address-taken array, so on sm_70 `flashGrid2R`'s `sv`,
+`o` and `qa` lived in the frame - 304 bytes of it, `cuobjdump -res-usage` - and every MMA paid a load and a store
+round trip through it. Passing the accumulator **by value** (`float4 mma1688Emu(float4, ...)`, `uint2`/`uint4` out of
+the `ldsm*Emu`) while keeping the calls non-inlined dropped the frame to 0, left the build alone (3m14s -> 3m04s)
+and left the fold byte-identical: **40,050 -> 14,674 ms**, 6MRR 1,534 -> 819. Inlining is the wrong direction and was
+measured to be: 42m30s of cicc, and because the launch bounds' register cap then bites, the frame grows to 976 bytes,
+the 261-residue fold only gains 11% and the 68-residue one gets slower.
+
+**Then the tensor core.** `mma.sync.aligned.m8n8k4` is Volta's own: one instruction is four m8n8k4 operations, i.e.
+16 rows x 16 columns over 4 of k = **1024 MACs, exactly one m16n8k8's worth**, on a 16-wide column tile instead of
+an 8-wide one. Its fragments read (rb = (lane>>2)&1, cbc = ((lane>>2)>>1)&1, hi = lane>>4): A at
+`[8rb+(lane&3)+4hi][4kb+{0,1}]` and `[4kb+{2,3}]`, B at `[8cbc+(lane&3)+4hi][...]`, and D eight f32 at
+`[8rb+(lane&1)+(i&2)+4hi][8cbc+(i&4)+(lane&2)+(i&1)]` - a 16x16 grid, not the m16n8k8 one, so `m8Retile` shuffles
+it back (s0 = C[g][2t], s1 = C[g][2t+1], s2 = C[g+8][2t], s3 = C[g+8][2t+1]). Both the maps and the retile check
+against a CPU reference at max|err| 0. The whole fold then: 5CAJ 261 aa **4,913 ms**, 6MRR 247 ms, pLDDT 96.01 /
+pTM 0.9135 unchanged, CA-CA against the shipped fold max 0.095 A, mean 0.051.
+
+🔴 **THE PORT'S REAL COST IS THE B OPERAND, NOT THE MMA.** m8n8k4 wants each thread to hold **four contiguous k**,
+and so does its A; every stage tile here is `[k][n]`, where those four sit a stride apart. sm_80 got that transpose
+free from `ldmatrix.trans`; Volta has nothing equivalent, so `ldmatrix.trans` is the instruction this port actually
+loses. Each kernel therefore needed its stage re-emitted as `[n][k]` (flashGrid2R's V, with
+`dim*BK + ((key>>2 ^ (dim>>2)&3)<<2) + (key&3)` bank-free at BK 48 and no padding) or, for the weights, a one-time
+host-side prepack to `[k/4][n][4]` (fusedTransitionK8, which also turns the cp.async copy into an identity).
+`triInK` 1,323 -> 202 ms, `gridInK` 985 -> 137, `triOutPK` 771 -> 100, `fusedTransitionK` 814 -> 120 as a new
+`fusedTransitionK8` dispatched on `ccOf() < 750` (sm_80+'s codegen byte-identical, REG:160 STACK:0 either way),
+`flashGrid2R` 2,547 -> 981 and 2,171 -> 687.
+
+🔴 **AND THE ACCUMULATOR'S OWN GRID IS REDUNDANT.** m8n8k4's fragments duplicate: A each element four times, B twice,
+so holding A in the m8n8k4 layout costs 2 registers per 4 k - 64 for C 128, not the 32 `xa` took. fusedTransitionK8
+reads A out of the shared rows instead and stays at REG:246, STACK:0.
+
+🔴 **RETILE THE PERSISTENT ACCUMULATOR ONCE, AT THE END.** A hand-written epilogue that mapped (row, dim) element by
+element gave pLDDT 47.3; keeping the verdict inside the m16n8k8 accumulator with `m8Retile` and leaving the epilogue
+untouched was exact. Sixteen shuffles a retile is affordable for a small result (the gate's 16x16, every chunk) and
+not for a running output (once a launch). And which register a destination needs must be chosen from **compile-time**
+alternatives - `__shfl_sync` broadcasts the source lane's choice, not the destination's, which is what broke 191 of
+256 entries before that was seen.
+
+🔴 **A STACK NUMBER HAS TO BE ATTRIBUTED TO AN INSTANTIATION BEFORE IT MEANS ANYTHING.** Only `ONE=true`'s two
+`flashGrid2R` forms are launched by this fold; their frames were 0 throughout while the `ONE=false` forms carried
+464 and 352 bytes, which reads like a spill and is not one.
+
+What is left is not a port. The fold's 4,890 ms of kernel time is cuBLAS 1,355 (its `volta_fp16_s884gemm` shapes run
+79.8 TFLOP/s in a 4,096 GEMM), magma 302, `lnGemmK` 302 and ~500 of elementwise; the rest is staging, softmax and
+layer norm, where a V100's missing `cp.async` and 96 KB of shared memory per SM (against 164) are what bite. The
+emulation-emptied floor is 3,538 ms. af2 is what was measured here: af3 and ef2 share these helpers and take the
+ABI change, and their kernels have not been built for sm_70.
+
 
 ### 🔴 10,127 tokens on Colab's RTX PRO 6000: 7.4 minutes, 6.9 with FP8 (2026-10-09)
 

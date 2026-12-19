@@ -22,27 +22,64 @@ inline LF_TLS bool MASK_ALL_ONES = false;
 // order it: commit and wait become nothing)
 // Volta (sm_70, a V100) has neither m16n8k8 nor ldmatrix: the m16n8k8 below is computed from the operand fragments by
 // warp shuffles (each thread gathers its two rows of A from its own quad and its two columns of B from the quads that
-// hold them, f32 sums) - the same fragments and results as the instruction, without the tensor cores. Not inlined:
-// a call each, where inlined into the unrolled kernels the device code grew ~50x and cicc ran past 35 minutes
+// hold them, f32 sums) - the same fragments and results as the instruction, without the tensor cores.
+// BY VALUE, AND THAT IS THE WHOLE OF IT: the first form of this took the accumulator through a `float*` from a
+// `__noinline__` function (kept a call each so the unrolled kernels' device code would not grow ~50x), which makes
+// every caller's accumulator an address-taken local array - so on a V100 flashGrid2R's sv/o/qa were local memory,
+// 304 bytes of the frame, and every MMA paid a load and a store round trip through it. Passing by value keeps the
+// calls and still frees the registers. Not inlining is right too: inlined, this file's device code made cicc run
+// 42 minutes and the launch bounds' register cap turned the frame into 976 bytes, for 11% on a 261-residue fold
+// and a slower 68-residue one (dev notes in v100-opt/docs/compose/spec/v100-optimization-ceiling.md).
+__device__ __forceinline__ __half2 emuH2(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
+__device__ __forceinline__ uint32_t emuU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-__device__ __noinline__ void mma1688Emu(float* acc, uint32_t a0, uint32_t a1, uint32_t b) {
+// LF_EMU_NOINLINE: the same helpers as one call each (the device code stays the size it was, and the build
+// stays ~3 minutes) instead of inlined (the unrolled kernels grow enough to keep cicc busy for 20). Both keep
+// the caller's arrays OUT of local memory - passing the accumulator by value is what does that, not inlining:
+// measured on a flashGrid2R-shaped kernel, by value 0 bytes of stack frame and 4.0x the shipped form's
+// throughput, inlined 0 bytes and 5.3x but at 228 registers against 113 (dev note in the report).
+#ifndef LF_EMU_NOINLINE
+#define LF_EMU_NOINLINE 1
+#endif
+#if LF_EMU_NOINLINE
+#define LF_EMU __device__ __noinline__
+#else
+#define LF_EMU __device__ __forceinline__
+#endif
+// LF_ABLATE (a measurement, never a shipped build): bit 1 empties the emulated MMA, bit 2 the emulated
+// shared loads, so what a real tensor-core port would still have to win can be weighed. The fold is then
+// wrong - only the clock is read. The helpers stay `__noinline__` calls, so the compiler cannot fold the
+// work away the way it would if the call were simply removed.
+#ifndef LF_ABLATE
+#define LF_ABLATE 0
+#endif
+LF_EMU float4 mma1688Emu(float4 c, uint32_t a0, uint32_t a1, uint32_t b) {
+#if LF_ABLATE & 1
+  (void)a0; (void)a1; (void)b; return c;
+#else
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  float c0 = c.x, c1 = c.y, c2 = c.z, c3 = c.w;
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
     uint32_t ar0 = __shfl_sync(~0u, a0, g * 4 + s), ar1 = __shfl_sync(~0u, a1, g * 4 + s);
     uint32_t bc0 = __shfl_sync(~0u, b, (2 * t) * 4 + s), bc1 = __shfl_sync(~0u, b, (2 * t + 1) * 4 + s);
-    float2 x0 = __half22float2(*reinterpret_cast<__half2*>(&ar0)), x1 = __half22float2(*reinterpret_cast<__half2*>(&ar1));
-    float2 y0 = __half22float2(*reinterpret_cast<__half2*>(&bc0)), y1 = __half22float2(*reinterpret_cast<__half2*>(&bc1));
-    acc[0] = fmaf(x0.x, y0.x, fmaf(x0.y, y0.y, acc[0])); acc[1] = fmaf(x0.x, y1.x, fmaf(x0.y, y1.y, acc[1]));
-    acc[2] = fmaf(x1.x, y0.x, fmaf(x1.y, y0.y, acc[2])); acc[3] = fmaf(x1.x, y1.x, fmaf(x1.y, y1.y, acc[3]));
+    float2 x0 = __half22float2(emuH2(ar0)), x1 = __half22float2(emuH2(ar1));
+    float2 y0 = __half22float2(emuH2(bc0)), y1 = __half22float2(emuH2(bc1));
+    c0 = fmaf(x0.x, y0.x, fmaf(x0.y, y0.y, c0)); c1 = fmaf(x0.x, y1.x, fmaf(x0.y, y1.y, c1));
+    c2 = fmaf(x1.x, y0.x, fmaf(x1.y, y0.y, c2)); c3 = fmaf(x1.x, y1.x, fmaf(x1.y, y1.y, c3));
   }
+  return make_float4(c0, c1, c2, c3);
+#endif
 }
-__device__ __noinline__ void mma1688hEmu(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t b) {
-  float2 r0 = __half22float2(*reinterpret_cast<__half2*>(&d[0])), r1 = __half22float2(*reinterpret_cast<__half2*>(&d[1]));
-  float acc[4] = {r0.x, r0.y, r1.x, r1.y};
-  mma1688Emu(acc, a0, a1, b);
-  __half2 h0 = __floats2half2_rn(acc[0], acc[1]), h1 = __floats2half2_rn(acc[2], acc[3]);
-  d[0] = *reinterpret_cast<uint32_t*>(&h0); d[1] = *reinterpret_cast<uint32_t*>(&h1);
+LF_EMU uint2 mma1688hEmu(uint2 d, uint32_t a0, uint32_t a1, uint32_t b) {
+#if LF_ABLATE & 1
+  (void)a0; (void)a1; (void)b; return d;
+#else
+  float2 r0 = __half22float2(emuH2(d.x)), r1 = __half22float2(emuH2(d.y));
+  float4 r = mma1688Emu(make_float4(r0.x, r0.y, r1.x, r1.y), a0, a1, b);
+  __half2 h0 = __floats2half2_rn(r.x, r.y), h1 = __floats2half2_rn(r.z, r.w);
+  return make_uint2(emuU32(h0), emuU32(h1));
+#endif
 }
 #endif
 __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -52,7 +89,8 @@ __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #elif __CUDA_ARCH__ < 750
-  mma1688Emu(d, a[0], a[1], b0); mma1688Emu(d, a[2], a[3], b1);
+  float4 e = mma1688Emu(mma1688Emu(make_float4(d[0], d[1], d[2], d[3]), a[0], a[1], b0), a[2], a[3], b1);
+  d[0] = e.x; d[1] = e.y; d[2] = e.z; d[3] = e.w;
 #else
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
                "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
@@ -82,7 +120,8 @@ __device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #elif __CUDA_ARCH__ < 750
-  mma1688hEmu(d, a[0], a[1], b0); mma1688hEmu(d, a[2], a[3], b1);
+  uint2 e = mma1688hEmu(mma1688hEmu(make_uint2(d[0], d[1]), a[0], a[1], b0), a[2], a[3], b1);
+  d[0] = e.x; d[1] = e.y;
 #else
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(a[1]), "r"(b0));
@@ -93,7 +132,8 @@ __device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32
 // m16n8k8 with an f16 accumulator (an 8-wide head's Q K^T)
 __device__ __forceinline__ void mma1688h(uint32_t* d, uint32_t a0, uint32_t a1, uint32_t b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-  mma1688hEmu(d, a0, a1, b);
+  uint2 e = mma1688hEmu(make_uint2(d[0], d[1]), a0, a1, b);
+  d[0] = e.x; d[1] = e.y;
 #else
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
                : "+r"(d[0]), "+r"(d[1]) : "r"(a0), "r"(a1), "r"(b));
@@ -164,24 +204,40 @@ template <int N> __device__ __forceinline__ void cpWait() {
 #endif
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-__device__ __noinline__ void ldsm2Emu(uint32_t* r, uint32_t a) {
+LF_EMU uint2 ldsm2Emu(uint32_t a) {
+#if LF_ABLATE & 2
+  (void)a; return make_uint2(0, 0);
+#else
   const int lane = threadIdx.x & 31;
+  uint32_t r[2];
 #pragma unroll
   for (int m = 0; m < 2; ++m) {
     uint32_t row = __shfl_sync(~0u, a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
     asm volatile("ld.shared.b32 %0, [%1];" : "=r"(r[m]) : "r"(row) : "memory");
   }
+  return make_uint2(r[0], r[1]);
+#endif
 }
-__device__ __noinline__ void ldsm4Emu(uint32_t* r, uint32_t a) {
+LF_EMU uint4 ldsm4Emu(uint32_t a) {
+#if LF_ABLATE & 2
+  (void)a; return make_uint4(0, 0, 0, 0);
+#else
   const int lane = threadIdx.x & 31;
+  uint32_t r[4];
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
     uint32_t row = __shfl_sync(~0u, a, 8 * m + (lane >> 2)) + (lane & 3) * 4;
     asm volatile("ld.shared.b32 %0, [%1];" : "=r"(r[m]) : "r"(row) : "memory");
   }
+  return make_uint4(r[0], r[1], r[2], r[3]);
+#endif
 }
-__device__ __noinline__ void ldsm4tEmu(uint32_t* r, uint32_t a) {
+LF_EMU uint4 ldsm4tEmu(uint32_t a) {
+#if LF_ABLATE & 2
+  (void)a; return make_uint4(0, 0, 0, 0);
+#else
   const int lane = threadIdx.x & 31;
+  uint32_t r[4];
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
     uint32_t r0 = __shfl_sync(~0u, a, 8 * m + 2 * (lane & 3)) + (lane >> 2) * 2;
@@ -191,14 +247,17 @@ __device__ __noinline__ void ldsm4tEmu(uint32_t* r, uint32_t a) {
     asm volatile("ld.shared.b16 %0, [%1];" : "=h"(hi) : "r"(r1) : "memory");
     r[m] = (uint32_t)lo | ((uint32_t)hi << 16);
   }
+  return make_uint4(r[0], r[1], r[2], r[3]);
+#endif
 }
 #endif
 // (Volta: the rows' addresses shuffled from the lanes that name them, then 32-bit shared loads - or, transposed, two
-// 16-bit loads from consecutive rows - giving each thread the registers ldmatrix gives it)
+// 16-bit loads from consecutive rows - giving each thread the registers ldmatrix gives it. By value for the same
+// reason as the MMA above: as `__noinline__ (uint32_t* r, ...)` the caller's operand array was local memory)
 __device__ __forceinline__ void ldsm2(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-  ldsm2Emu(r, a);
+  uint2 v = ldsm2Emu(a); r[0] = v.x; r[1] = v.y;
 #else
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                : "=r"(r[0]), "=r"(r[1]) : "r"(a) : "memory");
@@ -207,7 +266,7 @@ __device__ __forceinline__ void ldsm2(uint32_t* r, const void* p) {
 __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-  ldsm4Emu(r, a);
+  uint4 v = ldsm4Emu(a); r[0] = v.x; r[1] = v.y; r[2] = v.z; r[3] = v.w;
 #else
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
@@ -216,12 +275,53 @@ __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
 __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-  ldsm4tEmu(r, a);
+  uint4 v = ldsm4tEmu(a); r[0] = v.x; r[1] = v.y; r[2] = v.z; r[3] = v.w;
 #else
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
 #endif
 }
+// Volta's OWN tensor-core instruction. sm_70 has no m16n8k8 and no ldmatrix, but it has m8n8k4: one
+// instruction computes 16 rows x 16 columns over 4 of k (four m8n8k4 operations, 1024 MACs) - the same
+// work as one m16n8k8, on a 16-wide column tile instead of an 8-wide one. So a 16-key block of a 32-wide
+// head is 8 instructions where the emulation spends 4 m16n8k8 = 8 x 80 on shuffles, converts and FMAs.
+// The operands have to be in ITS layout (they are read straight out of the shared tiles in it, no
+// ldmatrix), and D comes back on a 16x16 grid that m8Retile puts back into the m16n8k8 accumulators the
+// rest of this file is written on:
+//   A  Q[8*rb + (lane&3) + 4*hi][4*kb + {0,1}] and [4*kb + {2,3}]
+//   B  K[8*cbc + (lane&3) + 4*hi][4*kb + {0,1}] and [4*kb + {2,3}]
+//   D  the i'th is C[8*rb + (lane&1) + (i&2) + 4*hi][8*cbc + (i&4) + (lane&2) + (i&1)]
+// (rb = (lane>>2)&1, cbc = ((lane>>2)>>1)&1, hi = lane>>4.) Both are checked against a CPU reference,
+// max|err| 0, alone and against the emulation's own fragments: tmp/probe_m8n8k4_map.cu.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#define LF_M8N8K4 1
+#else
+#define LF_M8N8K4 0
+#endif
+#if LF_M8N8K4
+__device__ __forceinline__ void mmaM8N8K4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+               : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+               : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+// D's 16x16 grid onto the m16n8k8 accumulator of the 8-key column block cb (s0 = C[g][2t],
+// s1 = C[g][2t+1], s2 = C[g+8][2t], s3 = C[g+8][2t+1]). Which register of D a thread needs is decided by
+// the DESTINATION's g and t, so it must be picked from eight compile-time shuffles: a shuffle carrying
+// the source lane's own choice hands back the wrong element (the first form of this missed 191 of 256).
+__device__ __forceinline__ void m8Retile(const float (&d)[8], int cb, float (&s)[4]) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int L = (g & 1) | ((t & 1) << 1) | (cb << 3) | (((g >> 2) & 1) << 4);
+  const int jb = (((g >> 1) & 1) << 1) | ((t >= 2) ? 4 : 0);
+  float lo[8], hi[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { lo[i] = __shfl_sync(~0u, d[i], L); hi[i] = __shfl_sync(~0u, d[i], L | 4); }
+  s[0] = jb == 0 ? lo[0] : jb == 2 ? lo[2] : jb == 4 ? lo[4] : lo[6];
+  s[1] = jb == 0 ? lo[1] : jb == 2 ? lo[3] : jb == 4 ? lo[5] : lo[7];
+  s[2] = jb == 0 ? hi[0] : jb == 2 ? hi[2] : jb == 4 ? hi[4] : hi[6];
+  s[3] = jb == 0 ? hi[1] : jb == 2 ? hi[3] : jb == 4 ? hi[5] : hi[7];
+}
+#endif
 
 constexpr int FA_BK = 64;
 template <int D> __host__ __device__ constexpr int fa2Ldk() { return D == 32 || D == 8 ? D : D + 8; }
@@ -1030,6 +1130,26 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
   auto Vst = [&](int s) { return Kst(s) + BK * LDK; };
   auto Bst = [&](int s) { return (half*)(smem + s * STAGE) + RR * 2 * BK * LDK; };
   int warp = tr >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  // Volta's PV (see the tile loop): the accumulators stay in the m8n8k4 layout across the whole key loop, whose
+  // B fragment is four KEYS at one head dim - four rows of the V tile, not contiguous - so V is staged
+  // transposed (V[dim][key]) for a 32-wide head, its four keys one 8-byte load. That takes exactly the bytes V's
+  // own stage already takes there (D * BK halves, LDK being D): the key index carries an XOR swizzle instead of
+  // padding, which lands the 16 dims a warp's B loads on 16 distinct bank pairs (bank 2 d + 2 (d >> 2) & 3).
+  constexpr bool VT32 = D == 32 && LF_M8N8K4;
+  constexpr bool ACC16 = LF_ACC16 && D == 32 && !ONE;
+  constexpr bool M8 = VT32 && !ACC16;
+  auto vtOff = [](int dim, int key) { return dim * BK + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
+  // eight dims of one key (the 16 bytes a V copy lands) into that layout; the halves arrive as four words so
+  // that nothing takes the address of the registers they came in
+  auto storeVT = [&](half* VT, int dim0, int key, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const uint32_t u = q == 0 ? w0 : q == 1 ? w1 : q == 2 ? w2 : w3;
+      const int dim = dim0 + 2 * q;
+      VT[vtOff(dim, key)] = __ushort_as_half((unsigned short)(u & 0xFFFFu));
+      VT[vtOff(dim + 1, key)] = __ushort_as_half((unsigned short)(u >> 16));
+    }
+  };
   const size_t rowsHere = rowsTotal, perHead = (rowsHere + RR - 1) / RR;
   // sw > 0: the blocks of one head walk sw row groups across each query tile before the next tile, so the resident
   // blocks share a bias tile (n x 64 halves, re-read from HBM by every row group once a head's bias outgrows L2) as
@@ -1055,12 +1175,13 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
   constexpr int KV_CHUNKS = BK * (D / 8), B_CHUNKS = BQ * (BK / 8);
   const half* biasHead = bias + (size_t)h * n * biasStride;
   constexpr int KV_PER = (KV_CHUNKS + NTR - 1) / NTR, B_PER = (B_CHUNKS + NT - 1) / NT;
-  const half* kvSrc[KV_PER]; int kvOff[KV_PER], kvJ[KV_PER];
+  const half* kvSrc[KV_PER]; int kvOff[KV_PER], kvJ[KV_PER], kvC[VT32 ? KV_PER : 1];
 #pragma unroll
   for (int k = 0; k < KV_PER; ++k) {
     int u = k * NTR + tr, jj = u / (D / 8), c = (u % (D / 8)) * 8;
     kvJ[k] = (KV_CHUNKS % NTR == 0 || u < KV_CHUNKS) ? jj : 1 << 30;
     kvOff[k] = fa2Kv<D>(jj, c);
+    if constexpr (VT32) kvC[k] = c;
     kvSrc[k] = base + (size_t)jj * posStride + Wd + c;
   }
   const half* bSrc[B_PER]; int bOff[B_PER], bC[B_PER]; bool bRow[B_PER];
@@ -1088,7 +1209,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       for (int k = 0; k < KV_PER; ++k) {
         if (KV_CHUNKS % NTR == 0 || kvJ[k] < (1 << 30)) {
           cpAsync16(K + kvOff[k], kvCur[k], true);
-          cpAsync16(V + kvOff[k], kvCur[k] + Wd, true);
+          if constexpr (VT32) {
+            const uint4 w = *reinterpret_cast<const uint4*>(kvCur[k] + Wd);
+            storeVT(V, kvC[k], kvJ[k], w.x, w.y, w.z, w.w);
+          } else cpAsync16(V + kvOff[k], kvCur[k] + Wd, true);
         }
         kvCur[k] += kvStep;
       }
@@ -1107,7 +1231,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       if (kvJ[k] >= (1 << 30)) continue;
       bool ok = j0 + kvJ[k] < n;
       cpAsync16(K + kvOff[k], ok ? kvCur[k] : base, ok);
-      cpAsync16(V + kvOff[k], (ok ? kvCur[k] : base) + Wd, ok);
+      if constexpr (VT32) {
+        uint4 w = ok ? *reinterpret_cast<const uint4*>(kvCur[k] + Wd) : make_uint4(0, 0, 0, 0);
+        storeVT(V, kvC[k], kvJ[k], w.x, w.y, w.z, w.w);
+      } else cpAsync16(V + kvOff[k], (ok ? kvCur[k] : base) + Wd, ok);
     }
     if constexpr (!NB) {   // (braced: an unbraced if constexpr over a #pragma'd loop lost the commit below)
 #pragma unroll
@@ -1173,7 +1300,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       for (int k = 0; k < KV_PER; ++k) {
         if (!(KV_CHUNKS % NTR == 0 || kvJ[k] < (1 << 30))) continue;
         *reinterpret_cast<uint4*>(K + kvOff[k]) = rkv[k][0];
-        *reinterpret_cast<uint4*>(V + kvOff[k]) = rkv[k][1];
+        if constexpr (VT32) storeVT(V, kvC[k], kvJ[k], rkv[k][1].x, rkv[k][1].y, rkv[k][1].z, rkv[k][1].w);
+        else *reinterpret_cast<uint4*>(V + kvOff[k]) = rkv[k][1];
       }
       if constexpr (!NB) {
 #pragma unroll
@@ -1193,9 +1321,28 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
   // D 8: one m16n8k8 A fragment a tile (rows g and g + 8, k 2 tig and one more) in qa[mt][0][0..1]
   static_assert(D != 8 || BK % 32 == 0, "an 8-wide head's K and V are read four key tiles an ldmatrix");
   uint32_t qa[MT][(D + 15) / 16][4];
+#if LF_M8N8K4
+  // the same Q in the m8n8k4 A fragment's layout - one row a thread (8*rb + (lane&3) + 4*hi) and four of k
+  // a register pair, so four registers a key-16 step where qa takes two. That is the price of Volta's
+  // instruction, and the reason only the 32-wide heads take it here
+  uint32_t qma[MT][D == 32 ? D / 4 : 1][2];
+  if constexpr (D == 32) {
+    const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+      for (int kb = 0; kb < D / 4; ++kb) {
+        qma[mt][kb][0] = q2(q0 + warp * 16 * MT + mt * 16 + arow, 4 * kb);
+        qma[mt][kb][1] = q2(q0 + warp * 16 * MT + mt * 16 + arow, 4 * kb + 2);
+      }
+  }
+#endif
   if constexpr (D == 8) {
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) { qa[mt][0][0] = q2(ib(mt), tig * 2); qa[mt][0][1] = q2(ib(mt) + 8, tig * 2); }
+  } else if constexpr (D == 32 && LF_M8N8K4) {
+    // (Q went to qma above: this layout is what the emulated m16n8k8 wants, and Volta's own instruction does
+    // not read it)
   } else {
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -1207,10 +1354,15 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       }
     }
   }
-  constexpr bool ACC16 = LF_ACC16 && D == 32 && !ONE;
   using OA = std::conditional_t<ACC16, uint32_t, float>;
   OA o[MT][D / 8][ACC16 ? 2 : 4] = {};
+  // Volta's PV keeps the output in the m8n8k4 accumulators instead (M8). They take the same registers: D 32
+  // over two 16-wide column blocks, eight floats a lane each, the row a lane's eight all share decided by rb.
+  float o8[M8 ? MT : 1][M8 ? D / 16 : 1][8] = {};
   float mx[MT][2], lsum0[MT] = {}, lsum2[MT] = {};
+  // M8: the row sums in the A fragments' own layout (a lane's A row is 8 rb + (lane&3) + 4 hi, so it sums
+  // its whole row), moved onto lsum0 / lsum2 - the m16n8k8 layout the epilogue reads - once a launch
+  float sOwn[M8 ? MT : 1] = {};
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) mx[mt][0] = mx[mt][1] = -INFINITY;
   int tiles = (n + BK - 1) / BK;
@@ -1249,7 +1401,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       }
     }
     uint32_t kb[2][4];
-    if constexpr (D == 32 || D == 64) ldsm4(kb[0], K + fa2Kv<D>(lane & 7, (lane >> 3) * 8));
+    if constexpr (D == 64 || (D == 32 && !LF_M8N8K4)) ldsm4(kb[0], K + fa2Kv<D>(lane & 7, (lane >> 3) * 8));
     else if constexpr (D == 16) ldsm4(kb[0], K + fa2Kv<D>((lane >> 4) * 8 + (lane & 7), ((lane >> 3) & 1) * 8));
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -1277,6 +1429,34 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       }
     }
     if constexpr (D == 32) {
+#if LF_M8N8K4
+      // a 16-key block at a time on Volta's own tensor core: eight m8n8k4 instructions cover D 32 (four of
+      // k each) for the block, then m8Retile puts the 16x16 grid back onto sh's two 8-key accumulators.
+      // The bias (and the last tile's mask, patched into sh above) is added here instead of being
+      // accumulated through f16, which is the one arithmetic difference the port makes
+      const int bcol = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; nt += 2) {
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+          for (int kb = 0; kb < D / 4; ++kb) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(K + fa2Kv<D>(nt * 8 + bcol, 4 * kb));
+            mmaM8N8K4(d8, qma[mt][kb][0], qma[mt][kb][1], bb.x, bb.y);
+          }
+          float s4[4];
+          m8Retile(d8, 0, s4);
+          float2 u = __half22float2(asH2(sh[mt][nt][0])), v = __half22float2(asH2(sh[mt][nt][1]));
+          sh[mt][nt][0] = pack2(s4[0] + u.x, s4[1] + u.y);
+          sh[mt][nt][1] = pack2(s4[2] + v.x, s4[3] + v.y);
+          m8Retile(d8, 1, s4);
+          u = __half22float2(asH2(sh[mt][nt + 1][0])); v = __half22float2(asH2(sh[mt][nt + 1][1]));
+          sh[mt][nt + 1][0] = pack2(s4[0] + u.x, s4[1] + u.y);
+          sh[mt][nt + 1][1] = pack2(s4[2] + v.x, s4[3] + v.y);
+        }
+      }
+#else
 #pragma unroll
       for (int nt = 0; nt < BK / 8; ++nt) {
         const int cur = nt & 1;
@@ -1287,6 +1467,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
           mma16816h(sh[mt][nt], qa[mt][1], kb[cur][2], kb[cur][3]);
         }
       }
+#endif
     } else if constexpr (D == 16) {
 #pragma unroll
       for (int nt = 0; nt < BK / 8; nt += 2) {
@@ -1366,7 +1547,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       }
     }
     uint32_t v8[4], vb[2][4];
-    if constexpr (D != 8) ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+    if constexpr (D != 8 && !M8) ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
     if (full) {
   #pragma unroll
       for (int mt = 0; mt < MT; ++mt) {
@@ -1385,6 +1566,25 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
             const __half2 h0 = __float2half2_rn(c0), h1 = __float2half2_rn(c1);
   #pragma unroll
             for (int et = 0; et < D / 8; ++et) { o[mt][et][0] = asU32(__hmul2(asH2(o[mt][et][0]), h0)); o[mt][et][1] = asU32(__hmul2(asH2(o[mt][et][1]), h1)); }
+          } else if constexpr (M8) {
+            // the m8n8k4 accumulator's rows are 8 rb + (lane&1) + (i&2) + 4 hi: all eight of a lane's are in the
+            // same half (rb picks it), but they are two different rows - r0 and r0 + 2 - where c0 / c1 belong to
+            // the m16n8k8 layout's rows g = lane>>2 and g + 8. So each row's factor comes back from its own quad,
+            // both candidates shuffled unconditionally (a shuffle in a branch on rb, or an argument that read rb,
+            // hands back the source lane's own choice) and the destination's rb selecting
+            const int mrb = (lane >> 2) & 1, r0 = 8 * mrb + (lane & 1) + 4 * (lane >> 4);
+            const int s0 = 4 * (r0 & 7), s1 = 4 * ((r0 + 2) & 7);
+            const float e0 = __shfl_sync(~0u, c0, s0), e1 = __shfl_sync(~0u, c1, s0);
+            const float g0 = __shfl_sync(~0u, c0, s1), g1 = __shfl_sync(~0u, c1, s1);
+            const float f0 = mrb ? e1 : e0, f2 = mrb ? g1 : g0;
+            const int ra = 8 * mrb + (lane & 3) + 4 * (lane >> 4), sa = 4 * (ra & 7);
+            const float h0 = __shfl_sync(~0u, c0, sa), h1 = __shfl_sync(~0u, c1, sa);
+            sOwn[mt] *= mrb ? h1 : h0;
+#pragma unroll
+            for (int e = 0; e < D / 16; ++e) {
+              o8[mt][e][0] *= f0; o8[mt][e][1] *= f0; o8[mt][e][4] *= f0; o8[mt][e][5] *= f0;
+              o8[mt][e][2] *= f2; o8[mt][e][3] *= f2; o8[mt][e][6] *= f2; o8[mt][e][7] *= f2;
+            }
           } else {
   #pragma unroll
             for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
@@ -1407,8 +1607,43 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
         pa[mt][1] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t][1]), hn[mt][1])));
         pa[mt][2] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][0]), hn[mt][0])));
         pa[mt][3] = ex2h2(asU32(__hsub2(asH2(sh[mt][2 * t + 1][1]), hn[mt][1])));
-        mma16816_lsum(lsum0[mt], lsum2[mt], pa[mt], ONES_H2, ONES_H2);
+        if constexpr (!M8) mma16816_lsum(lsum0[mt], lsum2[mt], pa[mt], ONES_H2, ONES_H2);
       }
+      if constexpr (M8) {
+        // P V on Volta's own tensor core: o8[mt][e] += P[16q][16k] V[16k][16d], four keys an instruction, the
+        // two 16-wide column blocks of the 32-wide head the two accumulator sets. A comes from the scores'
+        // registers by shuffle (P[row][key] lives on the lane g = row & 7, t = (key >> 1) & 3, in the register
+        // index (row >= 8) of the 8-key block key / 8), B straight out of the transposed V: four keys of one dim
+        // are one 8-byte load, no ldmatrix and no emulation either side. The row sums fall out of the same A
+        // registers in f32, which replaces the emulated ones-row MMA the m16n8k8 layout needed.
+        const int mrb = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
+        const int dcol = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+        float s[MT] = {};
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {             // keys 4 kb .. 4 kb + 3, a register pair each
+          const int r = (kb >> 1) * 2;               // pa of that 8-key block, row g
+          const int ta = (2 * kb) & 3, tb = (ta + 1) & 3;
+          uint32_t A0[MT], A1[MT];
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            uint32_t lo = __shfl_sync(~0u, pa[mt][r], Lb | ta), hi = __shfl_sync(~0u, pa[mt][r + 1], Lb | ta);
+            A0[mt] = mrb ? hi : lo;
+            lo = __shfl_sync(~0u, pa[mt][r], Lb | tb); hi = __shfl_sync(~0u, pa[mt][r + 1], Lb | tb);
+            A1[mt] = mrb ? hi : lo;
+            const float2 x = __half22float2(asH2(A0[mt])), y = __half22float2(asH2(A1[mt]));
+            s[mt] += (x.x + x.y) + (y.x + y.y);
+          }
+          // one V fragment feeds every mt: the columns a lane reads depend on the lane, not on the tile of queries
+#pragma unroll
+          for (int e = 0; e < D / 16; ++e) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(V + vtOff(16 * e + dcol, 16 * t + 4 * kb));
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) mmaM8N8K4(o8[mt][e], A0[mt], A1[mt], bb.x, bb.y);
+          }
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) sOwn[mt] += s[mt];
+      } else {
       if constexpr (D == 8) {
         if (t % 2 == 0) ldsm4t(v8, V + fa2Kv<D>((t + (lane >> 4)) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), 0));
 #pragma unroll
@@ -1425,6 +1660,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
           else { mma16816(o[mt][et], pa[mt], vb[cur][0], vb[cur][1]); mma16816(o[mt][et + 1], pa[mt], vb[cur][2], vb[cur][3]); }
         }
       }
+      }
     }
     }
     if constexpr (ONE) {
@@ -1437,6 +1673,18 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
   half2 ga[MT][D / 8], gb[MT][D / 8];
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
+    if constexpr (M8) {
+      // Volta's eight 16x16 grids back onto the m16n8k8 accumulators this epilogue is written on - the D/8
+      // 8-wide column blocks, once a launch rather than a tile (m8Retile is the map the QK phase verified) -
+      // and the row sums back onto lsum0 / lsum2 (row g's on lane g * 4, row g + 8's on the lane whose A row
+      // is g + 8)
+      lsum0[mt] = __shfl_sync(~0u, sOwn[mt], 16 * ((g >> 2) & 1) + (g & 3));
+      lsum2[mt] = __shfl_sync(~0u, sOwn[mt], 16 * ((g >> 2) & 1) + 4 + (g & 3));
+#pragma unroll
+      for (int e = 0; e < D / 16; ++e)
+#pragma unroll
+        for (int cb = 0; cb < 2; ++cb) m8Retile(o8[mt][e], cb, o[mt][2 * e + cb]);
+    }
     int i0 = ib(mt), i1 = i0 + 8;
     if constexpr (GATE_SM) {
       const half* G = (const half*)(smem + (size_t)(tiles & 1) * STAGE + G_OFF) + (size_t)rg * BQ * D;
