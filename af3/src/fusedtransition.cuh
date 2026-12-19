@@ -811,7 +811,7 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
   // a V100 (sm_70): the one-tile/one-stage form AF2's ReLU transition picks there runs on Volta's own tensor core,
   // which needs both weights transposed - ftWeightsM8 makes those once. Every other device takes the form below.
   if constexpr (RELU && C == 128 && MT == 1 && NC == 16 && NST == 1) {
-    if (ccOf() < 750) {
+    if (m8Runnable()) {
       const size_t smem8 = (size_t)R * (C + 8) * 2 + (size_t)C * NC * 2 + (size_t)NC * C * 2;
       WITH_PAIR_T(
         const half* w1t8 = ftWeightsM8(W1, I, C, NC, NC, I / NC, false);

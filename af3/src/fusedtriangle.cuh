@@ -292,10 +292,10 @@ __device__ __forceinline__ int tiSw(int k, int c) { return stageSw<TI_NC>(k, c);
 // are 8-byte aligned, so the swizzle has to be at that granularity, and 8 chunk positions is as far as
 // four bits of a bank pair reach). The cp.async copy stays one contiguous run: the swizzle permutes
 // chunks within a row, so a whole-row write covers the same bytes.
-inline bool m8Card() { return ccOf() < 75; }
+// (m8Runnable(), common.cuh: the one place this threshold is written)
 __host__ __device__ constexpr int tSw(int C, int n, int c) { return n * C + (c ^ ((n & (C / 8 - 1)) << 3)); }
 // triInK's weights (the projection's a|b, its gate, the gating linear - 5 C^2 halves) as the stage layout
-// of m8Card's kernel: [step][chunk][TI_NC n][C k], a step's two chunks adjacent so that the streaming
+// of m8Runnable()'s kernel: [step][chunk][TI_NC n][C k], a step's two chunks adjacent so that the streaming
 // kernel copies 2 TI_NC C halves in one run. A thread one 16-byte piece: eight k of one column, which is
 // one 16-bit read a row of the source (a gather, but once a weight)
 __global__ void tileTriInTK(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, half* __restrict__ out) {
@@ -331,7 +331,7 @@ inline const half* triInTilesT(const half* Wpg, const half* Wg, int C) {
   tileTriInTK<<<(unsigned)(((size_t)5 * C * C / 8 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, out);
   return tiles[{Wpg, Wg}] = out;
 }
-// any [K][ld] weight's cols columns in the [chunk][NC n][K k] stage layout of m8Card's kernels (tSw) - gridInK's
+// any [K][ld] weight's cols columns in the [chunk][NC n][K k] stage layout of m8Runnable()'s kernels (tSw) - gridInK's
 // Wq, triOutPK's Wout, the pair bias's projection: the streaming kernel then copies a chunk in one contiguous run,
 // and one global read at run time is one run of the source. A thread one 16-byte piece, eight k of one column -
 // a gather, but once a weight
@@ -1014,7 +1014,7 @@ void triInLaunch(const float* pair, const float* mask, const float* lnScale, con
   size_t smem = (size_t)R * (C + 8) * 2 + 2 * tiStage(C);
   // a Volta: the kernel reads its weights from the transposed stage layout triInTilesT makes (once a
   // weight), so Wpg is that tile's base and Wg is not read at all
-  const half* WpgT = m8Card() ? triInTilesT(Wpg, Wg, C) : Wpg;
+  const half* WpgT = m8Runnable() ? triInTilesT(Wpg, Wg, C) : Wpg;
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triInK<C, WARPS, TA, BIAS, PT>), (int)smem); attr = true; }
@@ -1058,7 +1058,7 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
     size_t tiles = (pp + R - 1) / R;
     // (a Volta: the output projection as its [C][C] transposed stage, once a weight - the one-shot triOutK below
     // is not launched there and keeps Wout as it is)
-    const half* WoutT = m8Card() ? gridInTilesT(Wout, C, C, C, C) : Wout;
+    const half* WoutT = m8Runnable() ? gridInTilesT(Wout, C, C, C, C) : Wout;
     WITH_PAIR_T(
       static LF_TLS int grid = 0;
       if (!grid) {
@@ -2163,8 +2163,8 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   constexpr int NQ = 4 * C, R = 16 * WARPS * MT;
   size_t smem = gridInSmem(WARPS, NCI, C);
   // a Volta: the kernel reads its weights from gridInTilesT's transposed stage layout (once a weight, cached)
-  const half* WqT = m8Card() ? gridInTilesT(Wq, C, NQ, NQ, NCI) : Wq;
-  const half* WbT = (m8Card() && Wb) ? gridInTilesT(Wb, C, 16, 16, 16) : Wb;
+  const half* WqT = m8Runnable() ? gridInTilesT(Wq, C, NQ, NQ, NCI) : Wq;
+  const half* WbT = (m8Runnable() && Wb) ? gridInTilesT(Wb, C, 16, 16, 16) : Wb;
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridInK<C, NQ, WARPS, PT, NCI, MT>), (int)smem); attr = true; }

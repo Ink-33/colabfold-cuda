@@ -1826,6 +1826,13 @@ inline int ccOf() {
   }();
   return cc;
 }
+// A V100 (sm_70) and nothing newer: Volta's own m8n8k4 is what the LF_M8N8K4 device paths are written for, and the
+// runtime dispatch beside them must say the same thing that macro says.  ccOf() is major * 10 + minor, so this is
+// "< 7.5" - writing "< 750" here reads as "< 75.0" and is true on an A100 (80), a T4 (75) and an H100 (90) as well,
+// which dispatches kernels whose bodies those architectures compile away and then reports success.  One name, one
+// threshold: the compile-time macro and this predicate can then only disagree in the one place they are written.
+inline bool m8Runnable() { return ccOf() < 75; }
+
 inline int ccMajor() { return ccOf() / 10; }
 static __global__ void fp8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
 // FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit
