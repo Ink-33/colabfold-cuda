@@ -900,6 +900,26 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
     bRow[k] = i < n; bC[k] = c; bOff[k] = qi * LDB + c;
     bBase[k] = (i < n ? i : 0) * biasStride + c;
   }
+#if LF_M8N8K4
+  // a V100 at D 32: m8n8k4's PV B fragment wants four contiguous KEYS of one dim, so V is staged [dim][key] with the same
+  // 4-key XOR flashGridHalf uses, and its copy cannot stay a 16-byte cp.async - eight channels of one key become eight
+  // 2-byte stores. That is a plain store into the buffer the warp is not reading: every warp owns its own two stages.
+  constexpr bool VTS = D == 32;
+  auto vtOffS = [](int dim, int key) { return dim * BK + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
+  auto putV = [&](half* V, int off, int key, const half* src, bool ok) {
+    if constexpr (VTS) {
+      const uint4 v4 = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
+      const half* s8 = reinterpret_cast<const half*>(&v4);
+      const int c0 = off - key * LDK;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) V[vtOffS(c0 + i, key)] = s8[i];
+    } else {
+      cpAsync16(V + off, src, ok);
+    }
+  };
+#else
+  auto putV = [&](half* V, int off, int key, const half* src, bool ok) { (void)key; cpAsync16(V + off, src, ok); };
+#endif
   auto issue = [&](int j0, int st) {
     half *K = Kst(st), *V = Vst(st), *B = Bst(st);
     bool last = j0 + BK > n;
@@ -911,7 +931,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
         if (k + 1 < KV_PER || KV_CHUNKS % 32 == 0 || kvJ[k] < (1 << 30)) {
           const half* src = kvp + kvBase[k];
           cpAsync16(K + kvOff[k], src, true);
-          cpAsync16(V + kvOff[k], src + Wd, true);
+          putV(V, kvOff[k], kvJ[k], src + Wd, true);
         }
       }
 #pragma unroll
@@ -931,7 +951,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
       bool ok = j0 + kvJ[k] < n;
       const half* src = base + (ok ? kvBase[k] + j0 * W4 : Wd);
       cpAsync16(K + kvOff[k], src, ok);
-      cpAsync16(V + kvOff[k], src + Wd, ok);
+      putV(V, kvOff[k], kvJ[k], src + Wd, ok);
     }
 #pragma unroll
     for (int k = 0; k < B_PER; ++k) {
@@ -984,6 +1004,12 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
   }
 #endif
   float o[D / 8][4] = {};
+#if LF_M8N8K4
+  // (VTS and vtOffS are above, beside the staging they serve: the row sums come off the A fragments in f32 instead of an
+  // emulated ones-MMA, and the m8n8k4 grid needs two accumulators - one instruction returns 16 dims, this head is 32)
+  float o8[VTS ? 2 : 1][8] = {};
+  float sOwn = 0.f;
+#endif
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
   for (int tile = warp, it = 0; tile < tiles; tile += KS, ++it) {
     int st = it & 1;
@@ -1090,8 +1116,28 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
       n0 = fmaxf(m0, t0); n1 = fmaxf(m1, t1);
       float c0 = exp2f(m0 - n0), c1 = exp2f(m1 - n1);
       l0 *= c0; l1 *= c1;
+#if LF_M8N8K4
+      if constexpr (VTS) {
+        // the m8n8k4 accumulator's rows are 8 rb + (lane&1) + (i&2) + 4 hi: a lane's eight are two rows, rr0 and rr0 + 2,
+        // where c0 / c1 belong to the m16n8k8 layout's rows g and g + 8 - so each row's factor comes back from its own
+        // quad, both candidates shuffled and the destination's rb selecting, as flashGridHalf's PV does.
+        const int rb2 = (lane >> 2) & 1, rr0 = 8 * rb2 + (lane & 1) + 4 * (lane >> 4);
+        const int qa0 = 4 * (rr0 & 7), qa1 = 4 * ((rr0 + 2) & 7);
+        const float e0 = __shfl_sync(~0u, c0, qa0), e1 = __shfl_sync(~0u, c1, qa0);
+        const float h0 = __shfl_sync(~0u, c0, qa1), h1 = __shfl_sync(~0u, c1, qa1);
+        const float f0 = rb2 ? e1 : e0, f2 = rb2 ? h1 : h0;
+        const int ra = 8 * rb2 + (lane & 3) + 4 * (lane >> 4), qs = 4 * (ra & 7);
+        const float ks0 = __shfl_sync(~0u, c0, qs), ks1 = __shfl_sync(~0u, c1, qs);
+        sOwn *= rb2 ? ks1 : ks0;
 #pragma unroll
-      for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
+        for (int dg = 0; dg < 2; ++dg) { o8[dg][0] *= f0; o8[dg][1] *= f0; o8[dg][4] *= f0; o8[dg][5] *= f0;
+                                        o8[dg][2] *= f2; o8[dg][3] *= f2; o8[dg][6] *= f2; o8[dg][7] *= f2; }
+      } else
+#endif
+      {
+#pragma unroll
+        for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
+      }
     }
     m0 = n0; m1 = n1;
 #pragma unroll
@@ -1099,7 +1145,35 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
       uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
                          ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
                          ex2h2(pack2(sv[2 * t + 1][2] - n1, sv[2 * t + 1][3] - n1)) };
-      mma16816_lsum(l0, l1, pa, ONES_H2, ONES_H2);
+#if LF_M8N8K4
+      if constexpr (!VTS)
+#endif
+        mma16816_lsum(l0, l1, pa, ONES_H2, ONES_H2);
+#if LF_M8N8K4
+      if constexpr (VTS) {
+        // read a fragment, and the row sums from the same A registers in f32 (so the ones-MMA above is not issued).
+        const int rb2 = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
+        const int dcol = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+        float srow = 0.f;
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+          const int rr = (kb >> 1) * 2, ta = (2 * kb) & 3, tb = (ta + 1) & 3;
+          uint32_t lo = __shfl_sync(~0u, pa[rr], Lb | ta), hi = __shfl_sync(~0u, pa[rr + 1], Lb | ta);
+          const uint32_t A0 = rb2 ? hi : lo;
+          lo = __shfl_sync(~0u, pa[rr], Lb | tb); hi = __shfl_sync(~0u, pa[rr + 1], Lb | tb);
+          const uint32_t A1 = rb2 ? hi : lo;
+          const float2 x = __half22float2(asH2(A0)), y = __half22float2(asH2(A1));
+          srow += (x.x + x.y) + (y.x + y.y);
+#pragma unroll
+          for (int dg = 0; dg < 2; ++dg) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(V + vtOffS(dcol + 16 * dg, 16 * t + 4 * kb));
+            mmaM8N8K4(o8[dg], A0, A1, bb.x, bb.y);
+          }
+        }
+        sOwn += srow;
+      } else
+#endif
+      {
 #pragma unroll
       for (int et = 0; et < D / 8; et += 2) {
         const int cur = (t * (D / 16) + (et >> 1)) & 1;
@@ -1108,8 +1182,21 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
         mma16816(o[et], pa, vb[cur][0], vb[cur][1]);
         mma16816(o[et + 1], pa, vb[cur][2], vb[cur][3]);
       }
+      }
     }
   }
+#if LF_M8N8K4
+  if constexpr (VTS) {
+    // the m8n8k4 grid onto the m16n8k8 accumulators the merge below speaks, and the row sums from sOwn (the A fragments)
+#pragma unroll
+    for (int dg = 0; dg < 2; ++dg) {
+      m8Retile(o8[dg], 0, o[2 * dg]);
+      m8Retile(o8[dg], 1, o[2 * dg + 1]);
+    }
+    l0 = __shfl_sync(~0u, sOwn, 16 * ((g >> 2) & 1) + (g & 3));
+    l1 = __shfl_sync(~0u, sOwn, 16 * ((g >> 2) & 1) + 4 + (g & 3));
+  }
+#endif
   __shared__ float Mx[KS * 16], Ls[KS * 16];
   if (tig == 0) { Mx[warp * 16 + g] = m0; Mx[warp * 16 + g + 8] = m1; Ls[warp * 16 + g] = l0; Ls[warp * 16 + g + 8] = l1; }
   if constexpr (KS == 4 && (D / 2) % 8 == 0) {
