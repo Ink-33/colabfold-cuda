@@ -298,6 +298,12 @@ __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
 #else
 #define LF_M8N8K4 0
 #endif
+// LF_M8_OFF (MEASUREMENT ONLY): take the emulated form on a card that has the m8 one, so one program can compare the
+// two arithmetics on the same tile (tmp/probe_flash_qk32.cu). Never set in a shipped build.
+#if defined(LF_M8_OFF) && LF_M8_OFF
+#undef LF_M8N8K4
+#define LF_M8N8K4 0
+#endif
 #if LF_M8N8K4
 __device__ __forceinline__ void mmaM8N8K4(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
