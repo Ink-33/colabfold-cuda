@@ -672,6 +672,16 @@ disappeared the moment the labels were checked. `rows` is exactly `L*L`. **Consi
 derived from a misread input holds together perfectly and is still wrong, which makes it harder to notice than an
 arithmetic slip. Check the input before trusting the trend.
 
+A seventh, with the widest blast radius of the lot: "cross-node single-symbol spread is about 3%" was itself a
+one-symbol sample - it came from `flashGridHalf` (235.31 against 228.46 ms). `lnHeadsK` measures **48%** across nodes
+(13.80 against 26.5 ms) while the whole fold differs by 2.7%, so there is no universal magnitude: how much a symbol moves
+depends on how sensitive that kernel is to the node's cache, clock and neighbour state. Cross-node single-symbol numbers
+can settle "is this a magnitude apart" and nothing more - **a sign needs a same-job comparison**, or a prior showing that
+symbol's spread is smaller than the difference being judged. That is the sixth time in this project that a number
+measured in one configuration was carried over as a general rule (after "870 ms of emulation left", "single-digit
+milliseconds", "six families", and the 3% itself), and the reason it repeats is that a rule of thumb is never labelled
+with the configuration it came from.
+
 Volta is the one part before Ampere with the tensor core but **without `ldmatrix`** - and, the part that matters,
 without `ldmatrix.trans`. That single absence is the entire cost of this port, and it has nothing to do with the
 MMA instruction itself:
