@@ -695,6 +695,18 @@ MMA instruction itself:
   remaining fold, and 96% of one flash kernel's own MMA time. Accumulate into the m8 grid for the whole loop and
   retile once; retiling per chunk eats the gain.
 
+### What reaches the masked 32-wide column attention
+
+The `!t.msaOnes` entry does not open from a gapped alignment, which is the obvious thing to try and it does not work:
+`msa_mask` marks padded positions, not alignment gaps. A real 512-row MSA carrying 22,000 gap characters still gives
+`msaOnes = 1` - 144 instrumented calls, all of them 1.
+
+What opens it is a template. `msaOnes = ones(msa_mask, N*L) && tmplOnes()`, and `tmplOnes()` is false as soon as one
+template row's mask is not all ones (evoformer.cuh:284-292) - which a template covering only part of the query
+produces. Measured trigger: a 100-residue sequence with a 68-residue PDB as `--template=<pdb>:A@0` gives
+`msaOnes = 0` and launches `flashGridHalf<32, 4, true, 64, true, 1, true>` 192 times - 21.62 ms of a 336 ms fold,
+6.7% - along with the dense `...true, 1, false>` form, so both want the same port.
+
 ### A guard that holds is not a branch that runs
 
 Three times this round a branch was read as live because its own condition held, while something earlier in the same
