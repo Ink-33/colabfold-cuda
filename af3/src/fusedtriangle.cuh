@@ -1108,6 +1108,10 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
   half* Xs = (half*)smem; half* Ws = Xs + R * LDX; float* Os = (float*)smem;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   size_t row0 = (size_t)blockIdx.x * R;
+#if LF_M8N8K4
+  // a V100: Wp arrives pre-laid as [n][k] with k contiguous (gridInTilesT) - one contiguous run of C*N halves
+  for (int t = (int)threadIdx.x; t < C * (N / 8); t += NTH) cpAsync16(Ws + (size_t)t * 8, Wp + (size_t)t * 8, true);
+#else
   {
     const int k0 = (int)threadIdx.x / (N / 8), c0 = ((int)threadIdx.x % (N / 8)) * 8;
 #pragma unroll
@@ -1116,6 +1120,7 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
       if ((C * (N / 8)) % NTH == 0 || k < C) cpAsync16(Ws + k * LDW + c0, Wp + (size_t)k * N + c0, true);
     }
   }
+#endif
   cpCommit();
   lnRowsToShared<C, R, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; },
                               lnScale, lnOffset, Xs, LDX, warp, lane);
@@ -1125,6 +1130,35 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
   cpWait<0>();
   __syncthreads();
   float acc[N / 8][4] = {};
+#if LF_M8N8K4
+  if constexpr (N == 16) {
+    // one m8n8k4 column block is exactly this projection's N. A from the LN'd rows in shared, one 8-byte read a 4-k
+    // chunk; B from the stage, four contiguous k under the lane's column. The stage's row here is the column (brow),
+    // not a key-row offset - this kernel holds the whole C*N weight - so the swizzle is (brow & (C/8-1)) << 3, and
+    // since 4*kb has its low two bits clear and the XOR only touches bits 3-4, one uint2 never crosses an 8-half group.
+    // A is read, not held: preloading it was v2, 16.10 against 16.08 (dev notes), for 64 registers this does not spend.
+    const int arow = 8 * ((lane >> 2) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int brow = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+    const int swb = (brow & (C / 8 - 1)) << 3;
+    const half* ar = Xs + (warp * 16 + arow) * LDX;
+    const half* br = Ws + brow * C;
+    float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kb = 0; kb < C / 4; ++kb) {
+      const uint2 aa = *reinterpret_cast<const uint2*>(ar + 4 * kb);
+      const uint2 bb = *reinterpret_cast<const uint2*>(br + (4 * kb ^ swb));
+      mmaM8N8K4(d8, aa.x, aa.y, bb.x, bb.y);
+    }
+    float s4[4];
+    m8Retile(d8, 0, s4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[0][i] = s4[i];
+    m8Retile(d8, 1, s4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[1][i] = s4[i];
+  } else
+#endif
+  {
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
   uint32_t xa[2][4], f[2][4];
   ldsm4(xa[0], Xs + (warp * 16 + (lane & 15)) * LDX + cl);
@@ -1143,6 +1177,9 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
       mma16816(acc[2 * n2], xa[xcur], f[cur][0], f[cur][1]); mma16816(acc[2 * n2 + 1], xa[xcur], f[cur][2], f[cur][3]);
     }
   }
+#if LF_M8N8K4
+  }
+#endif
   __syncthreads();
 #pragma unroll
   for (int nt = 0; nt < N / 8; ++nt) {
@@ -1181,9 +1218,10 @@ inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, 
   size_t smem = (size_t)R * (C + 8) * 2 + (size_t)C * (N + 8) * 2;
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
+    const half* w8 = m8Runnable() ? gridInTilesT(w, C, N, N, N) : w;
     if (!attr) { smemAttr((lnHeadsK<C, N, WARPS, PT>), (int)smem); attr = true; }
     lnHeadsK<C, N, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
-      x, scale, offset, w, out, rows, biasOut, L, H, stride, tr, r0, pairMask, rowBias));
+      x, scale, offset, w8, out, rows, biasOut, L, H, stride, tr, r0, pairMask, rowBias));
 }
 template <int N, int C = 128>
 inline void lnHeads128(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
