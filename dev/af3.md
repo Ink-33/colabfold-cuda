@@ -655,6 +655,14 @@ merged it into "every instance keeps STACK 0". No new measurement would have cau
 table. Same state (everything green), same shape (a claim outrunning its coverage), which is why it is written down
 instead of quietly fixed.
 
+A fifth: "single-digit milliseconds" was the price put on taking the small-row transition onto m8, and it was computed
+on the 261-residue tree - where that path had already been taking m8 for months, so the question did not apply there at
+all. On a 42-residue fold the emulated branch is **45% of the whole GPU time**: the threshold is
+`ceil(rows/64) >= MIN_BLOCKS` with the transition's rows exactly `L*L` (evoformer.cuh:2139), so it bites at
+**L <= 58** (58^2 gives 53 blocks, 59^2 gives 55), and there 116.51 -> 13.07 ms takes the fold 258.8 -> 147.8 ms.
+Same shape as the 870 ms instance above: a figure carried over from a configuration in which the question did not
+apply. Two instances of it in one round is the argument for pricing work per configuration rather than per kernel.
+
 Volta is the one part before Ampere with the tensor core but **without `ldmatrix`** - and, the part that matters,
 without `ldmatrix.trans`. That single absence is the entire cost of this port, and it has nothing to do with the
 MMA instruction itself:

@@ -880,7 +880,11 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   }
   // a part without cp.async (a T4: register-staged, LF_REG_STAGES): ONE weight stage, so two 64-row blocks of the one-tile
   // form fit its 64 KB SM (29 KB each) where every two-stage form held one block - 4 warps an SM
-  if (FT_ONE_STAGE && ccMajor() < 8 && (rows + 63) / 64 >= MIN_BLOCKS && fitsSmem((size_t)64 * (128 + 8) * 2 + ftStage<128, 16, RELU>())) {
+  // (a V100 takes small inputs here too: MIN_BLOCKS is an occupancy threshold, not a correctness floor, and below it
+  // the two-stage form would keep an emulated MMA reachable. `m8Runnable()` limits the relaxation to Volta, so a T4
+  // and every other pre-Ampere part keep the behaviour they have today.)
+  if (FT_ONE_STAGE && ccMajor() < 8 && ((rows + 63) / 64 >= MIN_BLOCKS || m8Runnable()) &&
+      fitsSmem((size_t)64 * (128 + 8) * 2 + ftStage<128, 16, RELU>())) {
     fusedTransitionAt<4, RELU, 1, 16, 1>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
     return true;
   }
