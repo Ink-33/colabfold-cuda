@@ -1177,9 +1177,7 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
       mma16816(acc[2 * n2], xa[xcur], f[cur][0], f[cur][1]); mma16816(acc[2 * n2 + 1], xa[xcur], f[cur][2], f[cur][3]);
     }
   }
-#if LF_M8N8K4
   }
-#endif
   __syncthreads();
 #pragma unroll
   for (int nt = 0; nt < N / 8; ++nt) {
