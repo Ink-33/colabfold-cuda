@@ -641,8 +641,11 @@ template geometry) - rf3's atom-block q/k norms and chirality term were found by
 
 ### Do not change what you cannot measure
 
-Every defect this round produced was found in a state where all the measurements were green. None of them is a bad
-measurement - each is a measurement whose **coverage was narrower than the change it was standing behind**. The
+Every defect this round produced was found in a state where the evidence was green. None is bad evidence - each is
+evidence whose **coverage was narrower than the claim it was standing behind**. Sometimes the evidence was a
+measurement (a green run proves the case you ran, and nothing about the cases you did not); sometimes it was a reading
+of the code (a guard that holds proves that branch is *permitted*, not that it is *reached* - an earlier `return` in
+the same scope can make it dead). One shape, two kinds of evidence. The
 first three are named where they occur below: a launch bound that was timed on exactly one architecture ("A bound
 added for Volta stays on Volta"), an "870 ms still convertible" figure extrapolated from the tree as it stood
 *before* the port instead of measured on the tree as it stood *after* ("Where the line ends"), and a runtime predicate
@@ -691,6 +694,26 @@ MMA instruction itself:
   hands back the wrong element - the first form of it missed 191 of 256. It is not free either: 333 ms of the
   remaining fold, and 96% of one flash kernel's own MMA time. Accumulate into the m8 grid for the whole loop and
   retile once; retiling per chunk eats the gain.
+
+### A guard that holds is not a branch that runs
+
+Three times this round a branch was read as live because its own condition held, while something earlier in the same
+scope had already returned:
+
+- `triOutK`: reached only from `triOutLaunch`'s `!fitsSmem(triOutPSmem)` fallback - on a V100 the persistent form fits,
+  so K is never launched there.
+- `evoformer.cuh:1741`: its `fitsSmem` holds on a V100 (89136 B against the 98304 B opt-in ceiling), but the branch at
+  `:1718` - `triFusedFits<bf16>()`, also true on a V100 - returns unconditionally at `:1735`, so `:1741` is dead there
+  and reaches it on a T4 only.
+- And a self-inflicted one: an awk that reported "which function contains line 1752" matched the enclosing evoformer
+  block instead of the sibling `if`, which made eight call sites look like they shared one gate when two of them did
+  not.
+
+The remedy is mechanical, not attentional: derive the path condition instead of reading it. Take every enclosing `if`
+of the branch as a conjunction, and every earlier `return` in the same scope as its negation; the branch runs iff the
+result is satisfiable *and none of its device-only conjuncts is false on the target card*. `emu_audit.py` does exactly
+that for this tree - it is the reason these three were settled by a script rather than by another round of eyeballing,
+and it should be extended rather than replaced when a new family of kernels is added.
 
 ### What each kernel chose
 
