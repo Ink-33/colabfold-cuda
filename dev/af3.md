@@ -672,15 +672,16 @@ disappeared the moment the labels were checked. `rows` is exactly `L*L`. **Consi
 derived from a misread input holds together perfectly and is still wrong, which makes it harder to notice than an
 arithmetic slip. Check the input before trusting the trend.
 
-A seventh, with the widest blast radius of the lot: "cross-node single-symbol spread is about 3%" was itself a
-one-symbol sample - it came from `flashGridHalf` (235.31 against 228.46 ms). `lnHeadsK` measures **48%** across nodes
-(13.80 against 26.5 ms) while the whole fold differs by 2.7%, so there is no universal magnitude: how much a symbol moves
-depends on how sensitive that kernel is to the node's cache, clock and neighbour state. Cross-node single-symbol numbers
-can settle "is this a magnitude apart" and nothing more - **a sign needs a same-job comparison**, or a prior showing that
-symbol's spread is smaller than the difference being judged. That is the sixth time in this project that a number
-measured in one configuration was carried over as a general rule (after "870 ms of emulation left", "single-digit
-milliseconds", "six families", and the 3% itself), and the reason it repeats is that a rule of thumb is never labelled
-with the configuration it came from.
+A seventh, and it corrects itself: "cross-node single-symbol spread is about 3%" was a one-symbol sample (from
+`flashGridHalf`, 235.31 against 228.46 ms), so it was rightly distrusted - but the 48% that replaced it was attributed to
+the wrong cause. `lnHeadsK` read 26.5 ms in nine logs and 13.8 in three others; a pinned rerun on **c099**, one of the
+nodes that produced 26.5, then gave 13.81 with `clocks.sm` at its 1380 MHz maximum. So the 1.9x is **not** a node
+property: the same node moved by that much between sessions. The rule therefore sharpens rather than relaxes - neither
+the node nor the session may be assumed, and **only a same-job, interleaved comparison supports a sign**; anything
+cross-job settles "is this a magnitude apart" and nothing else. That is the sixth time a number measured in one
+configuration was carried over as a general rule here (after "870 ms of emulation left", "single-digit milliseconds",
+"six families", and the 3% itself), and the reason it repeats is that a rule of thumb is never labelled with the
+configuration and the moment it came from.
 
 Volta is the one part before Ampere with the tensor core but **without `ldmatrix`** - and, the part that matters,
 without `ldmatrix.trans`. That single absence is the entire cost of this port, and it has nothing to do with the
