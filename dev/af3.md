@@ -683,6 +683,21 @@ configuration was carried over as a general rule here (after "870 ms of emulatio
 "six families", and the 3% itself), and the reason it repeats is that a rule of thumb is never labelled with the
 configuration and the moment it came from.
 
+An eighth entry is a consequence of the seventh, and it is the one that changes how acceptance is run. `lnHeadsK`'s
+emulated MMA had been priced at **~12.3 ms** from an `LF_ABLATE=1` pair taken in the slow state (26.5 -> 14.2). In the
+fast state the whole kernel is 13.80 ms, so that figure is now larger than the thing it was supposed to be a part of;
+printed beside 13.80 it reads as an arithmetic slip, and as an estimate of what porting would save its sign is
+**negative**: the m8 form measured 16.09 / 16.10 against 13.81 / 13.78 (one pinned job on c099, 208 launches each,
+`clocks.sm` at the 1380 MHz ceiling throughout). A delta carries the state it was taken in; an ablation delta carries
+it twice, once for the kernel and once for the hours between the two builds.
+
+That makes the zero test state-sensitive too. 命题五 - `LF_ABLATE=3` on the final tree leaving the fold's busy time
+unchanged - puts a baseline arm and an ablated arm side by side; run the two arms in different jobs and the session
+difference that moved one kernel by 1.9x *on one node* lands in the delta, and "zero = expected, non-zero = something
+was missed" fails on noise rather than on a missed instance. Both arms must be built and run **in one job, on one
+node, interleaved and repeated**. A cross-job delta is not a weaker measurement of the same quantity - it is a
+different quantity, and answering "did the enumeration miss an instance" with it is answering a question nobody asked.
+
 Volta is the one part before Ampere with the tensor core but **without `ldmatrix`** - and, the part that matters,
 without `ldmatrix.trans`. That single absence is the entire cost of this port, and it has nothing to do with the
 MMA instruction itself:
@@ -755,6 +770,47 @@ and it should be extended rather than replaced when a new family of kernels is a
 | `gridOutK` | `gridInTilesT`'s `[n][k]`; the WQ quarters split the **output columns**, not k, so 32 contiguous n a quarter is one contiguous copy and the swizzle degenerates to `brow << 3` (the block's B offset stops depending on which quarter it is in) | the gathered rows in shared | 3.18x |
 | `flashGridHalf` D 16 (QK, PV) | QK's K is `[key][dim]`, again the favourable side; PV's V staged transposed `[dim][key]` with the 4-key XOR - eight 2-byte stores a thread a tile, since `KV_PER` is 1 | Q pre-arranged once by shuffles into `qm8` (`Q` never depends on the key block); P from the scores' registers by shuffle | 2.24x over both phases |
 | `lnGemmK` | `tileWtM8K` re-lays the weight once into `[tile][n][k]`, cached by pointer | shared: an m8 A fragment set at C 256 and MT 2 would be 256 registers | 5.05x |
+
+### What lnHeadsK's two forms are made of
+
+`lnHeadsK<128,16,8,float>` is the one kernel this round ported and then took back: the m8 form measured 16.09 / 16.10
+ms against 13.81 / 13.78 for the emulation, in one pinned job (c099, 208 launches, `clocks.sm` at 1380 MHz
+throughout). The first explanation offered for it - "m8 reads B 32 times where the emulation reads it 8 times" - is
+wrong, and the census says so.
+
+The emulated body calls out. Its own SASS has 48 `CALL.REL.NOINC` and 21 shared loads in the whole kernel, because the
+helpers are `__noinline__` (LF_EMU) and are emitted as *local* functions named `<caller mangled>$<helper mangled>` -
+which `cuobjdump -sass -fun <kernel>` does not print, so a count taken there reports zero shared traffic for the
+emulated path. `nvdisasm -c` on the cubin that `cuobjdump -xelf` extracts does print them:
+
+| function | instructions | per call |
+|---|---|---|
+| `ldsm4tEmuj` (B) | 43 | 8 `SHFL` + 8 `LDS.U.U16` = 16 B a lane |
+| `ldsm4Emuj` (A) | 22 | 4 `SHFL` + 4 `LDS.U` = 16 B a lane |
+| `mma1688Emu` | 110 | 32 `HADD2`, 32 `FFMA`, 16 `SHFL`, 12 `LOP3`, and 4 `STL` + 4 `LDL` - it spills |
+
+Per thread per launch (C 128, N 16, 8 k-steps): the emulation is 8 + 8 + 32 calls = 4040 instructions, 256 B of shared
+reads and 96 shuffles; the m8 form is 30 `LDS.U.64` (B, the compiler folds one pair into an `LDS.U.128`) + 17
+`LDS.U.128` (A) + 128 `HMMA` = 175 instructions, 512 B and no shuffles at all. **23x fewer instructions, twice the
+shared-memory bytes, and slower.** So instruction count is not what this kernel was bound by; the shared path is:
+
+- Both operands are read twice per element. An m8n8k4 fragment is redundant where `ldmatrix`'s is not: A is 4 halves a
+  lane for 16 rows x *4* k (the m16n8k8 fragment spends the same 4 halves on 8 k), and B is 4 halves a lane for 16
+  columns x 4 k, each element in two lanes. 256 B for a 128 B tile, either side.
+- And B's reads collide. The stage is the pre-laid `[n][k]` buffer copied whole (`cpAsync16(Ws + t*8, Wp + t*8)`), so
+  the row stride is C halves = 256 B, a multiple of the 128-byte bank period: the row index contributes **nothing** to
+  bank spreading, and only the swizzle's `(brow & 15) << 3` does. `(brow & 15) * 4 mod 32` takes 8 values for 16 rows,
+  so two rows share a bank pair on every one of the 32 B loads - a 2-way conflict by construction, four bank passes for
+  a 256 B warp load.
+
+So B costs 2x the bytes and 2x again from the conflict - four times the emulated read's shared-memory cost - and what
+the port saved was FFMA, SFU and shuffle work, on pipes that were not the limit. (The kernel runs 2 blocks an SM off
+40 KB of shared memory, so there is no occupancy to gain either.)
+
+The removable half is the conflict: an 8-row XOR in the stage, or 8 halves of row padding, would put 16 rows on 16
+bank pairs. The 2x byte redundancy is the fragment layout's own price and stays. Which is why the axis for any third
+attempt is **the stage layout, not the read count** - and why the ceiling for it is "back to what the emulation
+already costs", not an obvious win.
 
 ### A bound added for Volta stays on Volta
 
