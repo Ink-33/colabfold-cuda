@@ -698,6 +698,16 @@ was missed" fails on noise rather than on a missed instance. Both arms must be b
 node, interleaved and repeated**. A cross-job delta is not a weaker measurement of the same quantity - it is a
 different quantity, and answering "did the enumeration miss an instance" with it is answering a question nobody asked.
 
+A tenth is this round's own, and its shape is worth naming because it damages two things at once. The A5 port was to
+be measured as two cuts - QK alone, then QK + PV - and the "QK alone" build was made from the *working copy*, which
+already carried a rename belonging to cut 2. So the arm that ran was cut 1 plus a half-applied cut 2: D 32's V stage
+and PV had flipped to the m8 form while still holding one 16-dim accumulator, which is half a PV. It measured 10.31 /
+5.53 ms where the real cut 1 measures 16.02 / 7.55, and it printed pLDDT 47.74 - so the wrong snapshot was **both
+faster and wrong**, and its headline number looks like a win. The rule is one line and it is not about care: **a
+measurement snapshot is generated from `git show HEAD:<file>`, never saved from the working copy**, and the patch that
+generates it reports its own diff size so "two hunks" can be checked before the build rather than after the
+measurement. A working copy is a hypothesis about what has been changed; it is not a record of what.
+
 Volta is the one part before Ampere with the tensor core but **without `ldmatrix`** - and, the part that matters,
 without `ldmatrix.trans`. That single absence is the entire cost of this port, and it has nothing to do with the
 MMA instruction itself:
