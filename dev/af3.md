@@ -721,6 +721,13 @@ scope had already returned:
   block instead of the sibling `if`, which made eight call sites look like they shared one gate when two of them did
   not.
 
+A fourth instance of the same shape, from the other side of the audit: a candidate finder whose pattern was
+`__global__`, a newline, then the name - so a one-line `__global__ void gaInK(...)` definition was invisible to it. A
+file whitelist would not have helped, because the file was never the problem. **A tool that cannot see something
+prints exactly what a tool that found nothing prints**, which is the same failure as the brace-swallowing early return
+one level down: in both cases the absence is in the reader, not in the tree. It is also why the instance registry has
+to be checked *against* CUPTI in both directions instead of using the static finder as the only source.
+
 The remedy is mechanical, not attentional: derive the path condition instead of reading it. Take every enclosing `if`
 of the branch as a conjunction, and every earlier `return` in the same scope as its negation; the branch runs iff the
 result is satisfiable *and none of its device-only conjuncts is false on the target card*. `emu_audit.py` does exactly
