@@ -961,6 +961,28 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
       qa[ks][0] = q2(i0, e); qa[ks][1] = q2(i1, e); qa[ks][2] = q2(i0, e + 8); qa[ks][3] = q2(i1, e + 8);
     }
   }
+#if LF_M8N8K4
+  // a V100 (sm_70): Q on m8n8k4's own A grid, as flashGridHalf builds it - a group of `qa` is 16 k, so 32 k is two of
+  // them, and Q does not depend on the key tile, so this happens once a launch.
+  uint32_t qm8[(D == 16 || D == 32) ? D / 4 : 1][2] = {};
+  if constexpr (D == 16 || D == 32) {
+    if (warp < tiles) {
+      const int mrb = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
+#pragma unroll
+      for (int ks = 0; ks < D / 16; ++ks) {
+        const uint32_t p4[4] = {qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3]};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int kb = ks * 4 + j, r = (j >> 1) * 2, ta = (2 * j) & 3, tb = (ta + 1) & 3;
+          uint32_t lo = __shfl_sync(~0u, p4[r], Lb | ta), hi = __shfl_sync(~0u, p4[r + 1], Lb | ta);
+          qm8[kb][0] = mrb ? hi : lo;
+          lo = __shfl_sync(~0u, p4[r], Lb | tb); hi = __shfl_sync(~0u, p4[r + 1], Lb | tb);
+          qm8[kb][1] = mrb ? hi : lo;
+        }
+      }
+    }
+  }
+#endif
   float o[D / 8][4] = {};
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
   for (int tile = warp, it = 0; tile < tiles; tile += KS, ++it) {
@@ -1017,6 +1039,26 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
         }
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
+#if LF_M8N8K4
+          if constexpr (D == 16 || D == 32) {
+            // m8n8k4 covers 16 queries x 16 keys over four of k: D 16 is four instructions, D 32 eight, one accumulator;
+            // m8Retile puts the 16x16 grid onto sv's two 8-key blocks. This stage has no XOR - LDK is D + 8, so a lane's
+            // four contiguous k are 8-byte aligned - and the bias and the last tile's mask are already in sv in f32, so
+            // the product is ADDED to them (the same one arithmetic difference as flashGridHalf's).
+            const int bcol = 8 * (((lane >> 2) >> 1) & 1) + (lane & 3) + 4 * (lane >> 4);
+            float d8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int kb = 0; kb < D / 4; ++kb) {
+              const uint2 bb = *reinterpret_cast<const uint2*>(K + ((nt + s) * 8 + bcol) * LDK + 4 * kb);
+              mmaM8N8K4(d8, qm8[kb][0], qm8[kb][1], bb.x, bb.y);
+            }
+            float s4[4];
+            m8Retile(d8, 0, s4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sv[nt + s][i] += s4[i];
+            continue;
+          }
+#endif
 #pragma unroll
           for (int k2 = 0; k2 < D / 32 + (D % 32 ? 1 : 0); ++k2) {
             if constexpr (D % 32 != 0) {
