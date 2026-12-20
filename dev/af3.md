@@ -663,6 +663,12 @@ all. On a 42-residue fold the emulated branch is **45% of the whole GPU time**: 
 Same shape as the 870 ms instance above: a figure carried over from a configuration in which the question did not
 apply. Two instances of it in one round is the argument for pricing work per configuration rather than per kernel.
 
+A sixth, and the quietest of them: a fake regularity - "rows is 1.08 to 2.12x L*L" - that was self-consistent under a
+mislabelled input (the three test sequences were 42, 60 and 70 residues under labels that said 40, 56 and 68) and
+disappeared the moment the labels were checked. `rows` is exactly `L*L`. **Consistency is not evidence**: a pattern
+derived from a misread input holds together perfectly and is still wrong, which makes it harder to notice than an
+arithmetic slip. Check the input before trusting the trend.
+
 Volta is the one part before Ampere with the tensor core but **without `ldmatrix`** - and, the part that matters,
 without `ldmatrix.trans`. That single absence is the entire cost of this port, and it has nothing to do with the
 MMA instruction itself:
