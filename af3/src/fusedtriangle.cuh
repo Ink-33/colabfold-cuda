@@ -1800,6 +1800,9 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
     }
   } else
 #endif
+  // (braced, as this file's own note at :1686 asks: an `else` that a #pragma'd loop follows directly is the
+  // wrong-code pattern that cost two builds. The brace stays in both preprocessor states.)
+  {
 #pragma unroll
   for (int q = 0; q < WQ; ++q) {
     if constexpr (WQ > 1) {        // this quarter's weight rows into the one buffer, every warp done with the last quarter's
@@ -1836,6 +1839,7 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
         else { mma16816(acc[et], xa[xcur], f[cur][0], f[cur][1]); mma16816(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]); }
       }
     }
+  }
   }
   // the accumulators through the warp's own Xs rows (only it read them), 64 f32 columns at a time
   float* Ys = reinterpret_cast<float*>(Xs + warp * 16 * LDX);

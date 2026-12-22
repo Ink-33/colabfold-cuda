@@ -703,6 +703,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
             for (int i = 0; i < 4; ++i) sv[nt + 1][i] += s4[i];
           } else
 #endif
+          // (braced, as fusedtriangle.cuh:1686 says: an `else` that a #pragma'd loop follows directly is not what
+          // this reads as - the brace stays in both preprocessor states, the `else` before the #endif)
+          {
 #pragma unroll
           for (int s = 0; s < 2; ++s) {
 #pragma unroll
@@ -720,6 +723,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
               mma16816(sv[nt + s], qa[k2 * 2], kb[0], kb[1]);
               if (k2 * 2 + 1 < D / 16) mma16816(sv[nt + s], qa[k2 * 2 + 1], kb[2], kb[3]);
             }
+          }
           }
         }
       }
