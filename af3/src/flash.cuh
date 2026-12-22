@@ -737,7 +737,14 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
       t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
       uint32_t vb[2][4];
+#if LF_M8N8K4
+      // VTM's PV reads V straight out of the transposed stage (no ldmatrix either side), so this prefetch's result is
+      // never used - a dead ldmatrix, which on Volta is 4 shuffles + 4 shared loads a key tile for nothing. (The other
+      // two ldsm4t of this buffer sit inside the generic PV loop, which VTM discards.)
+      if constexpr (!VTM) ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+#else
       ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+#endif
       float n0, n1;
       if (tile == 0) {
         n0 = t0; n1 = t1;
