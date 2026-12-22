@@ -659,7 +659,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, triIn256Smem<TA>(C
 triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
     TA* __restrict__ a, TA* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
-    const float* __restrict__ bias = nullptr, RectMap rm = {}) {
+    const float* __restrict__ bias = nullptr, RectMap rm = {}, bool m8tile = false) {   // m8tile: Wt is [col][k]
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
 #endif
@@ -674,6 +674,9 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
   // both are conflict-free - 87.9 -> 84.7 ms of ESMFold2's 5CAJ trunk, byte-identical
   static_assert(MT == 1 || XROUNDS == 1 || XROUNDS == MT, "row tiles a warp, or rounds");
   constexpr int NC = 16, CH = NC / 2, R = 16 * WARPS * MT, NTH = 32 * WARPS, LDX = C + 8, LDW = NC, KS = C / 16, LDT = R + 8;
+  // M8T: the arm Volta's m8n8k4 takes - AF2's 64-channel half-weight projection with its biases. Its weights are
+  // laid [col][k] per stage by tileTriInM8, and m8tile (a runtime flag that travels with the tile) says so.
+  constexpr bool M8T = C == 64 && sizeof(TA) == 2 && BIAS;
   auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
   constexpr size_t STAGE = (size_t)2 * C * LDW * 2;
   // (the stages and the a/b staging take the rows' memory once the rows are fragments: the launch gives the
@@ -707,7 +710,9 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
   const int steps = nAb + (t2 ? C / NC / 2 : 0);                          // (no t2: the gating linear skipped)
   auto stepOf = [&](int i) { return i < nAb ? ab0 + i : abSteps + (i - nAb); };   // (the weight tiles' step)
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
-  const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8, sw0 = sw(k0, c0_);
+  const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8;
+  // the m8 tile is already laid out the way its read wants it (tileTriInM8), so its stage copies identically
+  const int sw0 = (LF_M8N8K4 && M8T) ? (int)threadIdx.x * 8 : sw(k0, c0_);
   // step j's two weight tiles, each 16-byte piece handed to op(index, its place in stage st, its source)
   auto stage = [&](int j, int st, auto&& op) {
     half *w0 = W0(st) + sw0, *w1 = W1(st) + sw0;
@@ -791,6 +796,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
     // each k step's weight fragment loaded ahead of the previous half-step's MMAs (8 regs instead of 16,
     // keeping 4-warp MT=2 at C=128 and 16-warp XROUNDS=8 at C=256 inside 128 registers); each sum's k order unchanged
+    auto gemmGeneric16 = [&]() {
     uint32_t f0[4], f1[4];
     ldsm4t(f0, w0 + sw(kl, cl));
 #pragma unroll
@@ -802,6 +808,57 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #pragma unroll
       for (int mt = 0; mt < MT; ++mt) { mma16816(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma16816(q[mt][1], xa[mt][ks], f1[2], f1[3]); }
     }
+    };
+#if LF_M8N8K4
+    if constexpr (M8T) {
+      // m8tile rides WITH the tile (fast.cuh's prepack says which layout it wrote), so this arm and the prepack
+      // cannot disagree - the lesson job 111302 paid for.
+      if (m8tile) {
+        // BOTH B streams out of their [col][k] stages, one 8-byte read a lane each; A off the 16-k group xa holds,
+        // through the same compile-time shuffles the other Volta arms use; each plane is one 16x16 grid that
+        // m8Retile puts back on p/q, leaving the epilogue (a/b, and t2's half or e4m3 path) untouched
+        float d8p[MT][8] = {}, d8q[MT][8] = {};
+        const int mrbq = (lane >> 2) & 1, Lbq = ((lane & 3) << 2) | ((lane >> 4) << 4);
+        const int dcolq = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+        const int dqOff = (dcolq >> 2) & 3;
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) {
+            uint32_t q4[4][2];
+            const uint32_t p4[4] = {xa[mt][ks][0], xa[mt][ks][1], xa[mt][ks][2], xa[mt][ks][3]};
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+              const int r = (jb >> 1) * 2, ta_ = (2 * jb) & 3, tb_ = (ta_ + 1) & 3;
+              uint32_t lo = __shfl_sync(~0u, p4[r], Lbq | ta_), hi = __shfl_sync(~0u, p4[r + 1], Lbq | ta_);
+              q4[jb][0] = mrbq ? hi : lo;
+              lo = __shfl_sync(~0u, p4[r], Lbq | tb_); hi = __shfl_sync(~0u, p4[r + 1], Lbq | tb_);
+              q4[jb][1] = mrbq ? hi : lo;
+            }
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+              const int kb = ks * 4 + jb, off = (kb ^ dqOff) << 2;
+              const uint2 b0 = *reinterpret_cast<const uint2*>(w0 + (size_t)dcolq * C + off);
+              mmaM8N8K4(d8p[mt], q4[jb][0], q4[jb][1], b0.x, b0.y);
+              const uint2 b1 = *reinterpret_cast<const uint2*>(w1 + (size_t)dcolq * C + off);
+              mmaM8N8K4(d8q[mt], q4[jb][0], q4[jb][1], b1.x, b1.y);
+            }
+          }
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          m8Retile(d8p[mt], 0, p[mt][0]); m8Retile(d8p[mt], 1, p[mt][1]);
+          m8Retile(d8q[mt], 0, q[mt][0]); m8Retile(d8q[mt], 1, q[mt][1]);
+        }
+      } else {
+        gemmGeneric16();
+      }
+    } else {
+      gemmGeneric16();
+    }
+#else
+    gemmGeneric16();
+#endif
     if constexpr (BIAS) {
 #pragma unroll
       for (int nt = 0; nt < NC / 8; ++nt) {

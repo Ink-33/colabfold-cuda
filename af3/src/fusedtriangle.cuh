@@ -241,6 +241,29 @@ inline void tileTriIn(const half* Wpg, const half* Wg, int C, int NC, half* out)
   size_t n8 = (size_t)5 * C * C / 8;
   tileTriInK<<<(unsigned)((n8 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, NC, out);
 }
+// The same five segments re-laid for Volta's m8n8k4: inside each C*NC stage the tile becomes [col][k], the 4-k
+// groups XOR'd by the column, so a lane's B fragment is one contiguous 8-byte read. Only the positions INSIDE a
+// stage change - every block keeps the offset the [k][NC] form put it at - which is why the kernel's staging
+// arithmetic and its segment numbering stay untouched.
+__global__ void tileTriInM8K(const half* __restrict__ Wpg, const half* __restrict__ Wg, int C, int NC,
+                             half* __restrict__ out) {
+  size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;      // one (stage, column, 4-k group)
+  if (g >= (size_t)5 * C * C / 4) return;
+  const int perStage = (C / 4) * NC, t = (int)(g / perStage), r = (int)(g % perStage);
+  const int c = r / (C / 4), kb = r % (C / 4), k = 4 * kb;
+  const int k01 = C / NC;                                        // stages one 2C^2 segment holds
+  const int part = t < 2 * k01 ? 0 : t < 4 * k01 ? 1 : 2;
+  const int j = t - (part == 0 ? 0 : part == 1 ? 2 * k01 : 4 * k01);
+  const half* s = part < 2 ? Wpg + (size_t)k * 4 * C + part * 2 * C + j * NC + c
+                           : Wg + (size_t)k * C + j * NC + c;
+  const size_t rs = part < 2 ? (size_t)4 * C : (size_t)C;
+  half* d = out + (size_t)t * C * NC + (size_t)c * C + (((kb ^ ((c >> 2) & 3)) << 2));
+  d[0] = s[0]; d[1] = s[rs]; d[2] = s[2 * rs]; d[3] = s[3 * rs];
+}
+inline void tileTriInM8(const half* Wpg, const half* Wg, int C, int NC, half* out) {
+  size_t n4 = (size_t)5 * C * C / 4;
+  tileTriInM8K<<<(unsigned)((n4 + 255) / 256), 256, 0, STREAM>>>(Wpg, Wg, C, NC, out);
+}
 __global__ void tileTriIn3K(const half* __restrict__ Wp, const half* __restrict__ Wgate, const half* __restrict__ Wg,
                             int C, int NC, half* __restrict__ out) {
   size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8, seg = (size_t)2 * C * C;

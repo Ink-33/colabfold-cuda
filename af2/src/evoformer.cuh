@@ -1702,7 +1702,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((triIn256K<64, 4, half, 1, true, PT, 2>), (int)smem); attr = true; }
       triIn256K<64, 4, half, 1, true, PT, 2><<<(unsigned)((plane + 127) / 128), 128, smem, STREAM>>>(
-        pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias));
+        pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias, {}, w.wtInM8));
     float* prod = scratch<float>("ftri.prod", plane * C);
     const float one = 1.f, zero = 0.f;
     if (outgoing)
