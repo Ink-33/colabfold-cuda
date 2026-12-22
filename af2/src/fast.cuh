@@ -585,7 +585,7 @@ __global__ void interleaveTriK(const float* proj, const float* gate, const float
     else bias[t] = lb[col - 4 * C];
   }
 }
-struct TriFused { const half* wpg; const float* bias; const half* wt; const half* wout; };
+struct TriFused { const half* wpg; const float* bias; const half* wt; const half* wout; bool woutM8; };
 inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
   static LF_TLS std::map<std::pair<std::string, int>, TriFused> cache;
   auto it = cache.find({T, blk});
@@ -596,8 +596,13 @@ inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
     P(T + "/projection/bias", blk), P(T + "/gate/bias", blk), P(T + "/gating_linear/bias", blk), w, b, C);
   tileTriIn(w, PH(T + "/gating_linear/weights", blk), C, 16, wt);
   int outNc = (C == 64 || ccMajor() < 8) ? 32 : 16;
-  tileColumns(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
-  return cache[{T, blk}] = TriFused{w, b, wt, wout};
+  // Volta: triangleOutK's m8 arm reads one output column a lane, so its tile is laid [col][k] by tileRowsM8 - and the
+  // flag travels WITH the pointer, so the kernel is told the same bool rather than re-deriving it (job 111302: the
+  // host took the old [k][NC] tile through triangleOutRun's wtIn path while the kernel read [col][k], 0.24 A wrong).
+  const bool woutM8 = C == 64 && outNc == 32 && m8Runnable();
+  if (woutM8) tileRowsM8(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
+  else tileColumns(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
+  return cache[{T, blk}] = TriFused{w, b, wt, wout, woutM8};
 }
 
 // ---------------------------------------------------------------- a bias carried by the product
