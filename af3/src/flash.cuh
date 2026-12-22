@@ -263,6 +263,31 @@ __device__ __forceinline__ void ldsm2(uint32_t* r, const void* p) {
                : "=r"(r[0]), "=r"(r[1]) : "r"(a) : "memory");
 #endif
 }
+// The bias tile, read straight into the accumulator layout instead of through ldmatrix. A bias stage is [row][LDB]
+// with no XOR - it is padded, not swizzled - so the 8x8 matrix a lane needs is an address it can compute itself: four
+// LDS.32, no shuffle. On Volta ldsm4 is 4 SHFL + 4 LDS, and a same-address, same-conflict bench put the shuffle at
+// 38% of that read's cost (v100-opt/jobs/bench_ldsm.cu: 61.8-61.9% at two sizes), which is the whole of this
+// substitution. Nothing else changes: the four words are already the halves the m16n8k8 accumulator holds, so there
+// is no pack either.
+//   matrix m occupies rows [rowBase + (m&1)*8, +8) and columns [colBase + (m>>1)*8, +8)
+//   lane L holds row rowBase + (L>>2) + (m&1)*8, its bytes (L&3)*4 .. +3
+// (BIAS_WRONG_ROW: PROBE ONLY, never a shipped build - the same read one row off, the negative control for a
+// replacement whose "mapping" is an address rather than a layout flag.)
+template <int LDB>
+__device__ __forceinline__ void bias4(uint32_t (&r4)[4], const half* B, int rowBase, int colBase) {
+  // (c is a HALF offset: ldmatrix's byte offset (lane&3)*4 is two halves - the first form of this had 4, and the
+  //  read-level probe caught it at 96 of 128 words wrong)
+  const int lane = threadIdx.x & 31, q = lane >> 2, c = (lane & 3) * 2;
+#ifdef BIAS_WRONG_ROW
+  rowBase += 1;
+#endif
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    const half* a = B + (size_t)(rowBase + q + (m & 1) * 8) * LDB + colBase + (m >> 1) * 8 + c;
+    asm volatile("ld.shared.b32 %0, [%1];" : "=r"(r4[m]) : "r"((uint32_t)__cvta_generic_to_shared(a)) : "memory");
+  }
+}
+
 __device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
   uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
@@ -611,7 +636,11 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
 #pragma unroll
       for (int nt = 0; nt < BK / 8; nt += 2) {
         uint32_t r4[4];
+#if LF_M8N8K4
+        bias4<LDB>(r4, B, warp * 16, nt * 8);      // (a bias stage has no XOR: four LDS.32, no shuffle)
+#else
         ldsm4(r4, rowp + nt * 8);
+#endif
         if constexpr (D == 48) {
           uint32_t kb0[4], kb1[4], kb2[4];
           ldsm4(kb0, K + (nt * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
@@ -1670,7 +1699,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
 #pragma unroll
         for (int nt = 0; nt < BK / 8; nt += 2) {
           uint32_t r4[4];
+#if LF_M8N8K4
+          bias4<LDB>(r4, B, warp * 16 * MT + mt * 16, nt * 8);   // (row base as rowp: this kernel tiles MT rows a warp)
+#else
           ldsm4(r4, rowp + nt * 8);
+#endif
           sh[mt][nt][0] = r4[0]; sh[mt][nt][1] = r4[1]; sh[mt][nt + 1][0] = r4[2]; sh[mt][nt + 1][1] = r4[3];
         }
       }
