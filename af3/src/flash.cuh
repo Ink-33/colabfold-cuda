@@ -787,7 +787,6 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       // is two scalar MUFU.EX2.F16 in the SASS, 48 a warp's 48-key tile beside its 54 HMMA, each ~8 pipe
       // cycles, so the SFU is as busy as the tensor pipe, ~40% each; dev/af2.md, the SASS
       // experiment); its row sums on the tensor cores (P . ones), accumulated in f32 like O
-#pragma unroll
 #if LF_M8N8K4
       if constexpr (VTM) {
         // P V on Volta's own tensor core: 16 queries x 16 keys x 16 dims, four keys an instruction. A comes from the
@@ -795,6 +794,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
         // either side. The row sums fall out of the same A registers in f32, replacing the emulated ones-row MMA.
         const int rb2 = (lane >> 2) & 1, Lb = ((lane & 3) << 2) | ((lane >> 4) << 4);
         const int dcol = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+#pragma unroll
         for (int t = 0; t < BK / 16; ++t) {
           uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
                              ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
@@ -821,6 +821,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
         }
       } else
 #endif
+      // (braced like the QK stage above: this loop's #pragma must not be the first thing an `else` meets)
+      {
+#pragma unroll
       for (int t = 0; t < BK / 16; ++t) {
         uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
                            ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
@@ -834,6 +837,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
           mma16816(o[et], pa, vb[cur][0], vb[cur][1]);
           mma16816(o[et + 1], pa, vb[cur][2], vb[cur][3]);
         }
+      }
       }
     }
     // (REG: tile+1, loaded while this one computed, into the stage every warp has finished reading; then
