@@ -1831,7 +1831,26 @@ inline int ccOf() {
 // "< 7.5" - writing "< 750" here reads as "< 75.0" and is true on an A100 (80), a T4 (75) and an H100 (90) as well,
 // which dispatches kernels whose bodies those architectures compile away and then reports success.  One name, one
 // threshold: the compile-time macro and this predicate can then only disagree in the one place they are written.
-inline bool m8Runnable() { return ccOf() < 75; }
+// LF_M8N8K4 cannot be read here: it is 1 only for sub-75 DEVICE code, so in the host pass (this function) it is 0 on
+// every card, and testing it directly would disable the m8 dispatch on the V100 too. The two things it stands for are
+// asked the way a host can ask them instead: LF_M8_OFF (a command-line define - the arm whose bodies are compiled
+// away, so a launch into them reports success and computes nothing) and the probe kernel's ptxVersion (the code
+// actually loaded on this card - fp8Tensor's rule, twenty lines down).
+static __global__ void m8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
+inline bool m8Runnable() {
+  static const bool on = [] {
+#if defined(LF_M8_OFF) && LF_M8_OFF
+    return false;                                   // (that build's m8 bodies are empty: see LF_M8_OFF's note)
+#else
+    // (this build's code is for a card newer than the one it is running on - a compute_70 image on an Ampere SM,
+    // where m8n8k4 does not exist - so the m8 arm is not dispatchable whatever the card reports)
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
+    if (a.ptxVersion >= 75) return false;
+    return ccOf() < 75;
+#endif
+  }();
+  return on;
+}
 
 inline int ccMajor() { return ccOf() / 10; }
 static __global__ void fp8ProbeK() {}     // (its attributes name the architecture this card's code was compiled for)
