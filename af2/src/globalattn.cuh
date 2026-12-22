@@ -306,11 +306,29 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
     const half* __restrict__ wo, const float* __restrict__ bo, float* __restrict__ msa, int L, int N, int rowsPerBlock) {
   constexpr int C = ga::C, H = ga::H, D = ga::D, NIN = ga::NIN;
   constexpr int K = H * D, LDW = C + 8, LDX = K + 8;
+  // as in gaInK: the stage is filled here, so the layout is decided here too - no host prepack, no flag, and no way
+  // for the two to disagree. LDW8 = K + 4 halves = 136 B a column = 34 banks, so an 8-byte read a lane covers all
+  // 32 banks once (columns start two banks apart).
+  constexpr bool M8T = C == 64 && K == 64;
+  constexpr int LDW8 = K + 4;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
   __shared__ float sBo[C];
   const int b0 = blockIdx.x * 16;
-  for (int t = threadIdx.x; t < K * C; t += WARPS * 32) Ws[(t / C) * LDW + t % C] = wo[t];
+  if (LF_M8N8K4 && M8T) {
+    for (int t = threadIdx.x; t < K * C; t += WARPS * 32) {
+      const int k = t % K, c = t / K;
+      const half w = wo[(size_t)k * C + c];
+#if defined(GAOUT_WRONG_FILL)
+      // PROBE ONLY (never a shipped build): one 4-k group round, so the read below sees real but wrong columns
+      Ws[c * LDW8 + ((k + 4) & (K - 1))] = w;
+#else
+      Ws[c * LDW8 + k] = w;
+#endif
+    }
+  } else {
+    for (int t = threadIdx.x; t < K * C; t += WARPS * 32) Ws[(t / C) * LDW + t % C] = wo[t];
+  }
   if (threadIdx.x < C) sBo[threadIdx.x] = bo[threadIdx.x];
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -360,6 +378,39 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
     }
     float acc[C / 8][4] = {};
     uint32_t f[2][4];
+#if LF_M8N8K4
+    if constexpr (M8T) {
+      // as in gaInK: B out of the [col][k] stage one 8-byte read a lane, A off xa's 16-k groups through the shared
+      // shuffle recipe, each 16-column group retiled onto the accumulator the epilogue reads
+      float d8[C / 16][8] = {};
+      const int mrbq = (lane >> 2) & 1, Lbq = ((lane & 3) << 2) | ((lane >> 4) << 4);
+      const int dcolq = 8 * ((lane >> 3) & 1) + (lane & 3) + 4 * (lane >> 4);
+#pragma unroll
+      for (int ks = 0; ks < K / 16; ++ks) {
+        uint32_t q4[4][2];
+        const uint32_t p4[4] = {xa[ks][0], xa[ks][1], xa[ks][2], xa[ks][3]};
+#pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+          const int r = (jb >> 1) * 2, ta_ = (2 * jb) & 3, tb_ = (ta_ + 1) & 3;
+          uint32_t lo = __shfl_sync(~0u, p4[r], Lbq | ta_), hi = __shfl_sync(~0u, p4[r + 1], Lbq | ta_);
+          q4[jb][0] = mrbq ? hi : lo;
+          lo = __shfl_sync(~0u, p4[r], Lbq | tb_); hi = __shfl_sync(~0u, p4[r + 1], Lbq | tb_);
+          q4[jb][1] = mrbq ? hi : lo;
+        }
+#pragma unroll
+        for (int n2 = 0; n2 < C / 16; ++n2) {
+#pragma unroll
+          for (int jb = 0; jb < 4; ++jb) {
+            const uint2 bb = *reinterpret_cast<const uint2*>(Ws + (size_t)(dcolq + 16 * n2) * LDW8 + 4 * (ks * 4 + jb));
+            mmaM8N8K4(d8[n2], q4[jb][0], q4[jb][1], bb.x, bb.y);
+          }
+        }
+      }
+#pragma unroll
+      for (int n2 = 0; n2 < C / 16; ++n2) { m8Retile(d8[n2], 0, acc[2 * n2]); m8Retile(d8[n2], 1, acc[2 * n2 + 1]); }
+    } else
+#endif
+    {
     ldsm4t(f[0], Ws + kl * LDW + cl);
 #pragma unroll
     for (int ks = 0; ks < K / 16; ++ks)
@@ -370,6 +421,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
         else if (ks + 1 < K / 16) ldsm4t(f[cur ^ 1], Ws + ((ks + 1) * 16 + kl) * LDW + cl);
         mma16816(acc[2 * n2], xa[ks], f[cur][0], f[cur][1]); mma16816(acc[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
       }
+    }
     __syncwarp();
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
