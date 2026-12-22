@@ -459,8 +459,10 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
   const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8;
   // the m8 tile is already laid out the way its read wants it (tileRowsM8), so its stage copies identically -
-  // the piece arithmetic below is the same either way, only this base offset differs
-  const int sw0 = (LF_M8N8K4 && M8T) ? (int)threadIdx.x * 8 : stageSw<NC>(k0, c0_);
+  // the piece arithmetic below is the same either way, only this base offset differs. m8tile (the runtime flag that
+  // travels with the tile) is part of the test: the staging must follow whichever READER runs, and the reader is
+  // chosen by m8tile, not by the compile-time M8T - else a false flag identity-copies into a swizzled read.
+  const int sw0 = (LF_M8N8K4 && M8T && m8tile) ? (int)threadIdx.x * 8 : stageSw<NC>(k0, c0_);
   auto stage = [&](int n, int st, auto&& op) {
     half* w = Ws(st) + sw0;
     const half* s = Woutt + ((size_t)n * C + k0) * NC + c0_;
@@ -711,8 +713,10 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
   auto stepOf = [&](int i) { return i < nAb ? ab0 + i : abSteps + (i - nAb); };   // (the weight tiles' step)
   constexpr int ITER = (C * (NC / 8) + NTH - 1) / NTH;
   const int k0 = (int)threadIdx.x / (NC / 8), c0_ = ((int)threadIdx.x % (NC / 8)) * 8;
-  // the m8 tile is already laid out the way its read wants it (tileTriInM8), so its stage copies identically
-  const int sw0 = (LF_M8N8K4 && M8T) ? (int)threadIdx.x * 8 : sw(k0, c0_);
+  // the m8 tile is already laid out the way its read wants it (tileTriInM8), so its stage copies identically - and
+  // m8tile rides the test for the same reason as triOut256K's: the reader is chosen by the runtime flag, so the
+  // staging has to be too
+  const int sw0 = (LF_M8N8K4 && M8T && m8tile) ? (int)threadIdx.x * 8 : sw(k0, c0_);
   // step j's two weight tiles, each 16-byte piece handed to op(index, its place in stage st, its source)
   auto stage = [&](int j, int st, auto&& op) {
     half *w0 = W0(st) + sw0, *w1 = W1(st) + sw0;
