@@ -73,10 +73,13 @@ marker=/tmp/localfold-cuda-build log=/tmp/localfold-cuda-build.log
 # toolkit with a three-line translation unit - the flag goes on only where it compiles AND the backend stays quiet -
 # instead of keeping a table of versions. A refusing toolkit never sees the flag, so its stamp says splitnone: a tree built
 # there is built again on a machine that would honour it, rather than keeping machine code nobody asked for.
+# The probe compiles for the architectures this build targets ($archflags, decided above), NOT a hard-coded sm_70: a
+# toolkit that no longer compiles Volta (CUDA 13) would then fail the probe and every T4+ build would silently lose the
+# flag, which is the opposite of what the probe is for.
 splitc=() splitstamp=splitnone
 if [ -n "$nvcc_bin" ]; then
   printf '__global__ void scProbe() {}\n' > "$marker.sc.cu"
-  if [ -z "$("$nvcc_bin" -arch=sm_70 --split-compile "$nvccsplit" -c "$marker.sc.cu" -o "$marker.sc.o" 2>&1 | grep -i split-compile)" ] &&
+  if [ -z "$("$nvcc_bin" $archflags --split-compile "$nvccsplit" -c "$marker.sc.cu" -o "$marker.sc.o" 2>&1 | grep -i split-compile)" ] &&
      [ -f "$marker.sc.o" ]; then
     splitc=(--split-compile "$nvccsplit") splitstamp="split$nvccsplit"
   fi
