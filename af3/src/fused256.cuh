@@ -556,8 +556,8 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
 #if LF_M8N8K4
     if constexpr (M8T) {
       // m8tile rides WITH the tile: fast.cuh lays Wout [col][k] and passes the flag down, so this arm and the prepack
-      // cannot disagree. (Job 111302 is why this is a runtime flag: the host took the old [k][NC] tile through the
-      // wtIn path while this arm read [col][k], and the fold came out 0.24 A off with pLDDT +0.21 - wrong, not better.)
+      // cannot disagree. (A runtime flag and not a compile-time one, because the host took the old [k][NC] tile through
+      // the wtIn path while this arm read [col][k]: the fold came out 0.24 A off with pLDDT +0.21 - wrong, not better.)
       if (m8tile) {
         // B out of the [col][k] stage: a lane holds one output column (dcol8, two lanes a column - the m8n8k4
         // operand's redundancy) and reads its four contiguous k as one 8-byte word. D comes back as a 16x16 grid
@@ -816,7 +816,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 #if LF_M8N8K4
     if constexpr (M8T) {
       // m8tile rides WITH the tile (fast.cuh's prepack says which layout it wrote), so this arm and the prepack
-      // cannot disagree - the lesson job 111302 paid for.
+      // cannot disagree - the lesson the C 64 float arm's 0.24 A was paid for.
       if (m8tile) {
         // BOTH B streams out of their [col][k] stages, one 8-byte read a lane each; A off the 16-k group xa holds,
         // through the same compile-time shuffles the other Volta arms use; each plane is one 16x16 grid that
@@ -1311,7 +1311,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   // Only the C 64 float+bias arm takes it (that is AF2's pair track); every other shape keeps tileColumns.
   // The flag is decided once and then travels WITH the tile: a wtIn tile came from fast.cuh's prepack, which knows
   // which layout it wrote, and the kernel is told the same bool. (It used to be "compile-time in the kernel,
-  // !wtIn on the host", and AF2 passes wtIn - so the two disagreed and the fold was 0.24 A wrong, job 111302.)
+  // !wtIn on the host", and AF2 passes wtIn - so the two disagreed and the fold was 0.24 A wrong.)
   constexpr bool M8T = C == 64 && sizeof(TP) == 4;
   const bool m8t = M8T && ob != nullptr && m8Runnable() && (wtIn ? wtM8 : true);
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16, m8t);

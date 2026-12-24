@@ -674,8 +674,8 @@ arithmetic slip. Check the input before trusting the trend.
 
 A seventh, and it corrects itself: "cross-node single-symbol spread is about 3%" was a one-symbol sample (from
 `flashGridHalf`, 235.31 against 228.46 ms), so it was rightly distrusted - but the 48% that replaced it was attributed to
-the wrong cause. `lnHeadsK` read 26.5 ms in nine logs and 13.8 in three others; a pinned rerun on **c099**, one of the
-nodes that produced 26.5, then gave 13.81 with `clocks.sm` at its 1380 MHz maximum. So the 1.9x is **not** a node
+the wrong cause. `lnHeadsK` read 26.5 ms in nine logs and 13.8 in three others; a pinned rerun on one of the nodes that
+produced 26.5 then gave 13.81 with `clocks.sm` at its 1380 MHz maximum. So the 1.9x is **not** a node
 property: the same node moved by that much between sessions. The rule therefore sharpens rather than relaxes - neither
 the node nor the session may be assumed, and **only a same-job, interleaved comparison supports a sign**; anything
 cross-job settles "is this a magnitude apart" and nothing else. That is the sixth time a number measured in one
@@ -684,18 +684,19 @@ configuration was carried over as a general rule here (after "870 ms of emulatio
 configuration and the moment it came from.
 
 An eighth entry is a consequence of the seventh, and it is the one that changes how acceptance is run. `lnHeadsK`'s
-emulated MMA had been priced at **~12.3 ms** from an `LF_ABLATE=1` pair taken in the slow state (26.5 -> 14.2). In the
-fast state the whole kernel is 13.80 ms, so that figure is now larger than the thing it was supposed to be a part of;
+emulated MMA had been priced at **~12.3 ms** from an emulation-emptied pair taken in the slow state (26.5 -> 14.2). In
+the fast state the whole kernel is 13.80 ms, so that figure is now larger than the thing it was supposed to be a part of;
 printed beside 13.80 it reads as an arithmetic slip, and as an estimate of what porting would save its sign is
-**negative**: the m8 form measured 16.09 / 16.10 against 13.81 / 13.78 (one pinned job on c099, 208 launches each,
-`clocks.sm` at the 1380 MHz ceiling throughout). A delta carries the state it was taken in; an ablation delta carries
-it twice, once for the kernel and once for the hours between the two builds.
+**negative**: the m8 form measured 16.09 / 16.10 against 13.81 / 13.78 (one pinned job, 208 launches each, `clocks.sm`
+at the 1380 MHz ceiling throughout). A delta carries the state it was taken in; an ablation delta carries it twice, once
+for the kernel and once for the hours between the two builds.
 
-That makes the zero test state-sensitive too. 命题五 - `LF_ABLATE=3` on the final tree leaving the fold's busy time
-unchanged - puts a baseline arm and an ablated arm side by side; run the two arms in different jobs and the session
-difference that moved one kernel by 1.9x *on one node* lands in the delta, and "zero = expected, non-zero = something
-was missed" fails on noise rather than on a missed instance. Both arms must be built and run **in one job, on one
-node, interleaved and repeated**. A cross-job delta is not a weaker measurement of the same quantity - it is a
+That makes the zero test state-sensitive too. The zero test - the emulated MMA and the emulated shared reads emptied on
+the final tree, the fold's busy time then leaving unchanged - puts a baseline arm and an ablated arm side by side; run
+the two arms in different jobs and the session difference that moved one kernel by 1.9x *on one node* lands in the
+delta, and "zero = expected, non-zero = something was missed" fails on noise rather than on a missed instance. Both arms
+must be built and run **in one job, on one node, interleaved and repeated**. A cross-job delta is not a weaker
+measurement of the same quantity - it is a
 different quantity, and answering "did the enumeration miss an instance" with it is answering a question nobody asked.
 
 A tenth is this round's own, and its shape is worth naming because it damages two things at once. The A5 port was to
@@ -766,8 +767,8 @@ to be checked *against* CUPTI in both directions instead of using the static fin
 
 The remedy is mechanical, not attentional: derive the path condition instead of reading it. Take every enclosing `if`
 of the branch as a conjunction, and every earlier `return` in the same scope as its negation; the branch runs iff the
-result is satisfiable *and none of its device-only conjuncts is false on the target card*. `emu_audit.py` does exactly
-that for this tree - it is the reason these three were settled by a script rather than by another round of eyeballing,
+result is satisfiable *and none of its device-only conjuncts is false on the target card*. A script that does exactly
+that is the reason these three were settled by a checker rather than by another round of eyeballing,
 and it should be extended rather than replaced when a new family of kernels is added.
 
 ### What each kernel chose
@@ -784,7 +785,7 @@ and it should be extended rather than replaced when a new family of kernels is a
 ### What lnHeadsK's two forms are made of
 
 `lnHeadsK<128,16,8,float>` is the one kernel this round ported and then took back: the m8 form measured 16.09 / 16.10
-ms against 13.81 / 13.78 for the emulation, in one pinned job (c099, 208 launches, `clocks.sm` at 1380 MHz
+ms against 13.81 / 13.78 for the emulation, in one pinned job (208 launches, `clocks.sm` at 1380 MHz
 throughout). The first explanation offered for it - "m8 reads B 32 times where the emulation reads it 8 times" - is
 wrong, and the census says so.
 

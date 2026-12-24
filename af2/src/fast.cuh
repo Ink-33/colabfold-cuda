@@ -595,15 +595,15 @@ inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
   interleaveTriK<<<blocks((size_t)C * 4 * C), 256, 0, STREAM>>>(P(T + "/projection/weights", blk), P(T + "/gate/weights", blk),
     P(T + "/projection/bias", blk), P(T + "/gate/bias", blk), P(T + "/gating_linear/bias", blk), w, b, C);
   // Volta: triIn256K's m8 arm reads one output column a lane too, so its tiles are laid [col][k] by tileTriInM8 -
-  // same rule as Wout below, the flag travels with the pointer (job 111302: host and kernel disagreeing about the
-  // layout read the fold 0.24 A wrong, silently).
+  // same rule as Wout below, the flag travels with the pointer (host and kernel disagreeing about the layout read
+  // the fold 0.24 A wrong, silently).
   const bool wtInM8 = C == 64 && m8Runnable();
   if (wtInM8) tileTriInM8(w, PH(T + "/gating_linear/weights", blk), C, 16, wt);
   else tileTriIn(w, PH(T + "/gating_linear/weights", blk), C, 16, wt);
   int outNc = (C == 64 || ccMajor() < 8) ? 32 : 16;
   // Volta: triangleOutK's m8 arm reads one output column a lane, so its tile is laid [col][k] by tileRowsM8 - and the
-  // flag travels WITH the pointer, so the kernel is told the same bool rather than re-deriving it (job 111302: the
-  // host took the old [k][NC] tile through triangleOutRun's wtIn path while the kernel read [col][k], 0.24 A wrong).
+  // flag travels WITH the pointer, so the kernel is told the same bool rather than re-deriving it (the host took the
+  // old [k][NC] tile through triangleOutRun's wtIn path while the kernel read [col][k], 0.24 A wrong).
   const bool woutM8 = C == 64 && outNc == 32 && m8Runnable();
   if (woutM8) tileRowsM8(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
   else tileColumns(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);

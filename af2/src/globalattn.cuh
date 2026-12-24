@@ -50,14 +50,7 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
     for (int t = threadIdx.x; t < C * NIN; t += WARPS * 32) {
       int k = t % C, c = t / C;
       const half w = c < D ? wk[k * D + c] : c < 2 * D ? wv[k * D + c - D] : wg[k * H * D + c - 2 * D];
-#if defined(GAIN_WRONG_FILL)
-      // PROBE ONLY (never a shipped build): the same values one 4-k group round, so the read below sees real but
-      // wrong columns. A probe whose negative control cannot be red proves nothing - this is how gaInK's is made,
-      // because its layout is decided inside the kernel and there is no tile pointer to deliberately mismatch.
-      sm.Ws[c * LDW8 + ((k + 4) & (C - 1))] = w;
-#else
       sm.Ws[c * LDW8 + k] = w;
-#endif
     }
   } else {
     for (int t = threadIdx.x; t < C * NIN; t += WARPS * 32) {
@@ -319,12 +312,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
     for (int t = threadIdx.x; t < K * C; t += WARPS * 32) {
       const int k = t % K, c = t / K;
       const half w = wo[(size_t)k * C + c];
-#if defined(GAOUT_WRONG_FILL)
-      // PROBE ONLY (never a shipped build): one 4-k group round, so the read below sees real but wrong columns
-      Ws[c * LDW8 + ((k + 4) & (K - 1))] = w;
-#else
       Ws[c * LDW8 + k] = w;
-#endif
     }
   } else {
     for (int t = threadIdx.x; t < K * C; t += WARPS * 32) Ws[(t / C) * LDW + t % C] = wo[t];

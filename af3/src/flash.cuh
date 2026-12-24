@@ -29,34 +29,17 @@ inline LF_TLS bool MASK_ALL_ONES = false;
 // 304 bytes of the frame, and every MMA paid a load and a store round trip through it. Passing by value keeps the
 // calls and still frees the registers. Not inlining is right too: inlined, this file's device code made cicc run
 // 42 minutes and the launch bounds' register cap turned the frame into 976 bytes, for 11% on a 261-residue fold
-// and a slower 68-residue one (dev notes in v100-opt/docs/compose/spec/v100-optimization-ceiling.md).
+// and a slower 68-residue one.
 __device__ __forceinline__ __half2 emuH2(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
 __device__ __forceinline__ uint32_t emuU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-// LF_EMU_NOINLINE: the same helpers as one call each (the device code stays the size it was, and the build
-// stays ~3 minutes) instead of inlined (the unrolled kernels grow enough to keep cicc busy for 20). Both keep
-// the caller's arrays OUT of local memory - passing the accumulator by value is what does that, not inlining:
-// measured on a flashGrid2R-shaped kernel, by value 0 bytes of stack frame and 4.0x the shipped form's
-// throughput, inlined 0 bytes and 5.3x but at 228 registers against 113 (dev note in the report).
-#ifndef LF_EMU_NOINLINE
-#define LF_EMU_NOINLINE 1
-#endif
-#if LF_EMU_NOINLINE
+// the helpers are one call each (the device code stays the size it was, and the build stays ~3 minutes) rather than
+// inlined (the unrolled kernels grow enough to keep cicc busy for 20). Both keep the caller's arrays OUT of local
+// memory - passing the accumulator by value is what does that, not inlining: measured on a flashGrid2R-shaped kernel,
+// by value 0 bytes of stack frame and 4.0x the shipped form's throughput, inlined 0 bytes and 5.3x but at 228
+// registers against 113.
 #define LF_EMU __device__ __noinline__
-#else
-#define LF_EMU __device__ __forceinline__
-#endif
-// LF_ABLATE (a measurement, never a shipped build): bit 1 empties the emulated MMA, bit 2 the emulated
-// shared loads, so what a real tensor-core port would still have to win can be weighed. The fold is then
-// wrong - only the clock is read. The helpers stay `__noinline__` calls, so the compiler cannot fold the
-// work away the way it would if the call were simply removed.
-#ifndef LF_ABLATE
-#define LF_ABLATE 0
-#endif
 LF_EMU float4 mma1688Emu(float4 c, uint32_t a0, uint32_t a1, uint32_t b) {
-#if LF_ABLATE & 1
-  (void)a0; (void)a1; (void)b; return c;
-#else
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   float c0 = c.x, c1 = c.y, c2 = c.z, c3 = c.w;
 #pragma unroll
@@ -69,17 +52,12 @@ LF_EMU float4 mma1688Emu(float4 c, uint32_t a0, uint32_t a1, uint32_t b) {
     c2 = fmaf(x1.x, y0.x, fmaf(x1.y, y0.y, c2)); c3 = fmaf(x1.x, y1.x, fmaf(x1.y, y1.y, c3));
   }
   return make_float4(c0, c1, c2, c3);
-#endif
 }
 LF_EMU uint2 mma1688hEmu(uint2 d, uint32_t a0, uint32_t a1, uint32_t b) {
-#if LF_ABLATE & 1
-  (void)a0; (void)a1; (void)b; return d;
-#else
   float2 r0 = __half22float2(emuH2(d.x)), r1 = __half22float2(emuH2(d.y));
   float4 r = mma1688Emu(make_float4(r0.x, r0.y, r1.x, r1.y), a0, a1, b);
   __half2 h0 = __floats2half2_rn(r.x, r.y), h1 = __floats2half2_rn(r.z, r.w);
   return make_uint2(emuU32(h0), emuU32(h1));
-#endif
 }
 #endif
 __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
@@ -205,9 +183,6 @@ template <int N> __device__ __forceinline__ void cpWait() {
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
 LF_EMU uint2 ldsm2Emu(uint32_t a) {
-#if LF_ABLATE & 2
-  (void)a; return make_uint2(0, 0);
-#else
   const int lane = threadIdx.x & 31;
   uint32_t r[2];
 #pragma unroll
@@ -216,12 +191,8 @@ LF_EMU uint2 ldsm2Emu(uint32_t a) {
     asm volatile("ld.shared.b32 %0, [%1];" : "=r"(r[m]) : "r"(row) : "memory");
   }
   return make_uint2(r[0], r[1]);
-#endif
 }
 LF_EMU uint4 ldsm4Emu(uint32_t a) {
-#if LF_ABLATE & 2
-  (void)a; return make_uint4(0, 0, 0, 0);
-#else
   const int lane = threadIdx.x & 31;
   uint32_t r[4];
 #pragma unroll
@@ -230,12 +201,8 @@ LF_EMU uint4 ldsm4Emu(uint32_t a) {
     asm volatile("ld.shared.b32 %0, [%1];" : "=r"(r[m]) : "r"(row) : "memory");
   }
   return make_uint4(r[0], r[1], r[2], r[3]);
-#endif
 }
 LF_EMU uint4 ldsm4tEmu(uint32_t a) {
-#if LF_ABLATE & 2
-  (void)a; return make_uint4(0, 0, 0, 0);
-#else
   const int lane = threadIdx.x & 31;
   uint32_t r[4];
 #pragma unroll
@@ -248,7 +215,6 @@ LF_EMU uint4 ldsm4tEmu(uint32_t a) {
     r[m] = (uint32_t)lo | ((uint32_t)hi << 16);
   }
   return make_uint4(r[0], r[1], r[2], r[3]);
-#endif
 }
 #endif
 // (Volta: the rows' addresses shuffled from the lanes that name them, then 32-bit shared loads - or, transposed, two
@@ -266,21 +232,16 @@ __device__ __forceinline__ void ldsm2(uint32_t* r, const void* p) {
 // The bias tile, read straight into the accumulator layout instead of through ldmatrix. A bias stage is [row][LDB]
 // with no XOR - it is padded, not swizzled - so the 8x8 matrix a lane needs is an address it can compute itself: four
 // LDS.32, no shuffle. On Volta ldsm4 is 4 SHFL + 4 LDS, and a same-address, same-conflict bench put the shuffle at
-// 38% of that read's cost (v100-opt/jobs/bench_ldsm.cu: 61.8-61.9% at two sizes), which is the whole of this
+// 38% of that read's cost (61.8-61.9% at two sizes), which is the whole of this
 // substitution. Nothing else changes: the four words are already the halves the m16n8k8 accumulator holds, so there
 // is no pack either.
 //   matrix m occupies rows [rowBase + (m&1)*8, +8) and columns [colBase + (m>>1)*8, +8)
 //   lane L holds row rowBase + (L>>2) + (m&1)*8, its bytes (L&3)*4 .. +3
-// (BIAS_WRONG_ROW: PROBE ONLY, never a shipped build - the same read one row off, the negative control for a
-// replacement whose "mapping" is an address rather than a layout flag.)
 template <int LDB>
 __device__ __forceinline__ void bias4(uint32_t (&r4)[4], const half* B, int rowBase, int colBase) {
   // (c is a HALF offset: ldmatrix's byte offset (lane&3)*4 is two halves - the first form of this had 4, and the
   //  read-level probe caught it at 96 of 128 words wrong)
   const int lane = threadIdx.x & 31, q = lane >> 2, c = (lane & 3) * 2;
-#ifdef BIAS_WRONG_ROW
-  rowBase += 1;
-#endif
 #pragma unroll
   for (int m = 0; m < 4; ++m) {
     const half* a = B + (size_t)(rowBase + q + (m & 1) * 8) * LDB + colBase + (m >> 1) * 8 + c;
@@ -317,16 +278,10 @@ __device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
 //   B  K[8*cbc + (lane&3) + 4*hi][4*kb + {0,1}] and [4*kb + {2,3}]
 //   D  the i'th is C[8*rb + (lane&1) + (i&2) + 4*hi][8*cbc + (i&4) + (lane&2) + (i&1)]
 // (rb = (lane>>2)&1, cbc = ((lane>>2)>>1)&1, hi = lane>>4.) Both are checked against a CPU reference,
-// max|err| 0, alone and against the emulation's own fragments: tmp/probe_m8n8k4_map.cu.
+// max|err| 0, alone and against the emulation's own fragments.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
 #define LF_M8N8K4 1
 #else
-#define LF_M8N8K4 0
-#endif
-// LF_M8_OFF (MEASUREMENT ONLY): take the emulated form on a card that has the m8 one, so one program can compare the
-// two arithmetics on the same tile (tmp/probe_flash_qk32.cu). Never set in a shipped build.
-#if defined(LF_M8_OFF) && LF_M8_OFF
-#undef LF_M8N8K4
 #define LF_M8N8K4 0
 #endif
 #if LF_M8N8K4
