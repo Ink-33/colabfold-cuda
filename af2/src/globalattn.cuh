@@ -468,6 +468,12 @@ inline void globalAttentionFused(float* msa, const float* msaMask, int L, int N,
 //               cuBLASLt's f32-output GEMM ran a GEMM and then its epilogue over the whole MSA (0.62 + 0.93 ms)
 inline void lnQkvg64(const float* x, const float* lnS, const float* lnO, const half* W, const float* qb, half* out,
                      size_t q0, size_t rows) {
+  // (on a Volta gridInK reads its weight in the m8 tile layout - gridInTilesT's transpose of it, af3/src/fusedtriangle.cuh,
+  // a chunk's NC*C halves contiguous - and this launcher passes the plain qkvg. No call can ask for it today: the shape
+  // gate in the row attention needs Wp == 8 * 8, i.e. a head left unpadded, which is flashNarrow's answer, and
+  // flashNarrow is false wherever flashRegStaged() is - a Volta. This stops the edit that makes it reachable instead
+  // of a fold that reads a plain weight as tiles.)
+  if (m8Runnable()) { fprintf(stderr, "af2: the extra MSA's fused q/k/v/gate projection has no tiled weight on a V100\n"); lfExit(1); }
   constexpr int C = 64, NQ = 256, WARPS = 8, NC = 64, R = 16 * WARPS;
   const size_t smem = (size_t)R * (C + 8) * 2 + (size_t)2 * C * (NC + 8) * 2 + (size_t)C * 24 * 2;
   static LF_TLS bool attr = false;
