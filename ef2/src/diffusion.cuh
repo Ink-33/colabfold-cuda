@@ -13,6 +13,8 @@
 #pragma once
 #include "atoms.cuh"
 #include "../../af3/src/multigpu.cuh"      // (several GPUs: the token attention's query rows, EF2_QLO)
+#include "../../af3/src/upswiglu90.cuh"    // (Hopper fused e4m3 up-projection + SwiGLU -> e4m3)
+#include "../../af3/src/denoisegemm90.cuh" // (Hopper TMA+wgmma denoiser GEMMs: q/k/v/g, outProj)
 
 constexpr int DIFFUSION_HALF_WINDOW = 64;     // the diffusion's atom stacks are windowed (128) in both references
 
@@ -105,6 +107,17 @@ inline void transitionLayer(float* x, size_t rows, int C, const std::string& B) 
     half* xnh = scratch<half>("dtr.xnh", std::min(rows, chunk) * C);
     float* abOut = scratch<float>("dtr.ab", std::min(rows, chunk) * 2 * Hd);
     half* gh = scratch<half>("dtr.gh", std::min(rows, chunk) * Hd);
+    if ((Hd & 7) == 0 && (C & 7) == 0) {
+      half* abOutH = reinterpret_cast<half*>(abOut);
+      for (size_t r0 = 0; r0 < rows; r0 += chunk) {
+        size_t r = std::min(chunk, rows - r0);
+        layerNorm<half>(x + r0 * C, xnh, r, C, F(B + "norm/scale"), F(B + "norm/offset"));
+        ltGemm(xnh, Wh(ab), abOutH, true, r, C, 2 * Hd, nullptr, false, 0.f);
+        swigluRowsH8K<<<blocks(r * (size_t)(Hd >> 3)), 256, 0, STREAM>>>(abOutH, gh, r, Hd);
+        gemmHPre(gh, Fh(B + "outProjection"), x + r0 * C, r, Hd, C, 1.f);
+      }
+      return;
+    }
     for (size_t r0 = 0; r0 < rows; r0 += chunk) {
       size_t r = std::min(chunk, rows - r0);
       layerNorm<half>(x + r0 * C, xnh, r, C, F(B + "norm/scale"), F(B + "norm/offset"));
@@ -137,6 +150,161 @@ inline NoiseLevel noiseLevel(float t, float sigma) {
 __global__ void fourierK(const float* w, const float* b, const float* level, float* out, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = cosf(2.f * 3.14159265358979323846f * (level[0] * w[i] + b[i]));
+}
+// Fast 96-block noiseEmbedK for Ct == 768 (1 block = 8 output channels, 128 threads = 4 warps splitting K, FP32 reduction)
+__global__ void noiseEmbed768K(const float* __restrict__ fw, const float* __restrict__ fb,
+                               const float* __restrict__ level, const float* __restrict__ lnScale,
+                               const float* __restrict__ lnOffset, const float* __restrict__ Wp,
+                               float* __restrict__ noise, int nf) {
+  __shared__ float sFour[1024];
+  __shared__ float sW[4], sVar[4];  // other warps can still be reading the sums
+  __shared__ float sPart[4][8];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;  // 128 threads = 4 warps
+  const float lv0 = __ldg(level);
+  float sum = 0.f;
+  for (int i = tid; i < nf; i += 128) {
+    float v = cosf(2.f * 3.14159265358979323846f * (lv0 * __ldg(fw + i) + __ldg(fb + i)));
+    sFour[i] = v; sum += v;
+  }
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  if (lane == 0) sW[warp] = sum;
+  __syncthreads();
+  const float mean = ((sW[0] + sW[1]) + (sW[2] + sW[3])) / (float)nf;
+  float ss = 0.f;
+  for (int i = tid; i < nf; i += 128) { float d = sFour[i] - mean; sFour[i] = d; ss += d * d; }
+  for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
+  if (lane == 0) sVar[warp] = ss;
+  __syncthreads();
+  const float inv = rsqrtf(((sVar[0] + sVar[1]) + (sVar[2] + sVar[3])) / (float)nf + 1e-5f);
+  for (int i = tid; i < nf; i += 128) {
+    float v = sFour[i] * inv;
+    if (lnScale) v *= __ldg(lnScale + i);
+    if (lnOffset) v += __ldg(lnOffset + i);
+    sFour[i] = v;
+  }
+  __syncthreads();
+  // 96 blocks x 8 channels = 768 channels; each warp handles 1/4 of K, 4 threads per channel -> 8 channels = 32 lanes
+  const int c0 = blockIdx.x * 8;
+  const int ch = lane & 7, kSub = lane >> 3;  // kSub in 0..3, warp in 0..3 -> 16-way K split
+  float acc = 0.f;
+  for (int k = warp * 4 + kSub; k < nf; k += 16)
+    acc = fmaf(sFour[k], __ldg(Wp + (size_t)k * 768 + c0 + ch), acc);
+  acc += __shfl_xor_sync(~0u, acc, 16);
+  acc += __shfl_xor_sync(~0u, acc, 8);
+  if (kSub == 0) sPart[warp][ch] = acc;
+  __syncthreads();
+  if (tid < 8) noise[c0 + tid] = (sPart[0][tid] + sPart[1][tid]) + (sPart[2][tid] + sPart[3][tid]);
+}
+// Fused fourierK + LN(1, nf) + matvec(nf -> Ct) for conditioningSingle (replaces 3 launches incl. M=1 cuBLAS GEMM; nf <= 1024)
+__global__ void noiseEmbedK(const float* __restrict__ fw, const float* __restrict__ fb,
+                            const float* __restrict__ level, const float* __restrict__ lnScale,
+                            const float* __restrict__ lnOffset, const float* __restrict__ Wp,
+                            float* __restrict__ noise, int nf, int Ct) {
+  __shared__ float sFour[1024];
+  __shared__ float sW[2], sVar[2];  // other warps can still be reading the sums
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5; // 64 threads = 2 warps
+  const float lv0 = __ldg(level);
+  float sum = 0.f;
+  for (int i = tid; i < nf; i += 64) {
+    float v = cosf(2.f * 3.14159265358979323846f * (lv0 * __ldg(fw + i) + __ldg(fb + i)));
+    sFour[i] = v; sum += v;
+  }
+  for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
+  if (lane == 0) sW[warp] = sum;
+  __syncthreads();
+  const float mean = (sW[0] + sW[1]) / (float)nf;
+  float ss = 0.f;
+  for (int i = tid; i < nf; i += 64) { float d = sFour[i] - mean; sFour[i] = d; ss += d * d; }
+  for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(~0u, ss, o);
+  if (lane == 0) sVar[warp] = ss;
+  __syncthreads();
+  const float inv = rsqrtf((sVar[0] + sVar[1]) / (float)nf + 1e-5f);
+  for (int i = tid; i < nf; i += 64) {
+    float v = sFour[i] * inv;
+    if (lnScale) v *= __ldg(lnScale + i);
+    if (lnOffset) v += __ldg(lnOffset + i);
+    sFour[i] = v;
+  }
+  __syncthreads();
+  const int c = blockIdx.x * 64 + tid;
+  if (c >= Ct) return;
+  float acc = 0.f;
+  for (int k = 0; k < nf; ++k) acc = fmaf(sFour[k], __ldg(Wp + (size_t)k * Ct + c), acc);
+  noise[c] = acc;
+}
+// Fused coordsInputK + coordsLinear([A,6]@[6,Ca], cols 3..5 zero) + addK(c0) -> q[A, Ca] (exact FP32, Ca % 4 == 0)
+__global__ void coordsLinearAddK(const float* __restrict__ xNoisy, const float* __restrict__ level,
+                                 const float* __restrict__ W, const float* __restrict__ c0,
+                                 float* __restrict__ q, int A, int Ca, int A0 = 0) {
+  const int c4 = Ca >> 2;
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t tot = (size_t)A * c4;
+  if (t >= tot) return;
+  const int a = (c4 == 32) ? (int)(t >> 5) : (int)(t / (size_t)c4);
+  const int c = (c4 == 32) ? (int)(t & 31) : (int)(t % (size_t)c4);
+  const int ab = A0 ? (a % A0) : a;
+  const float inv = __ldg(level + 1);
+  const float rx = __ldg(xNoisy + (size_t)a * 3 + 0) * inv;
+  const float ry = __ldg(xNoisy + (size_t)a * 3 + 1) * inv;
+  const float rz = __ldg(xNoisy + (size_t)a * 3 + 2) * inv;
+  const float4 w0 = __ldg(reinterpret_cast<const float4*>(W + 0 * Ca) + c);
+  const float4 w1 = __ldg(reinterpret_cast<const float4*>(W + 1 * Ca) + c);
+  const float4 w2 = __ldg(reinterpret_cast<const float4*>(W + 2 * Ca) + c);
+  const float4 b  = __ldg(reinterpret_cast<const float4*>(c0) + (size_t)ab * c4 + c);
+  reinterpret_cast<float4*>(q)[t] = make_float4(
+      fmaf(rz, w2.x, fmaf(ry, w1.x, fmaf(rx, w0.x, b.x))),
+      fmaf(rz, w2.y, fmaf(ry, w1.y, fmaf(rx, w0.y, b.y))),
+      fmaf(rz, w2.z, fmaf(ry, w1.z, fmaf(rx, w0.z, b.z))),
+      fmaf(rz, w2.w, fmaf(ry, w1.w, fmaf(rx, w0.w, b.w))));
+}
+// Fused decoder LN(q, 128) + outputLinear([A,128]@[128,3]) + edmCombineK -> xDenoised[A, 3] (1 warp/atom, exact FP32)
+__global__ void decoderOutEdm128K(const float* __restrict__ q, const float* __restrict__ lnScale,
+                                  const float* __restrict__ lnOffset, const float* __restrict__ W,
+                                  const float* __restrict__ xNoisy, const float* __restrict__ level,
+                                  float* __restrict__ xDenoised, int A) {
+  const int a = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (a >= A) return;
+  const int lane = threadIdx.x & 31;
+  float4 v = reinterpret_cast<const float4*>(q + (size_t)a * 128)[lane];
+  float sum = (v.x + v.y) + (v.z + v.w);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { sum += __shfl_xor_sync(~0u, sum, o); }
+  const float mean = sum * (1.f / 128.f);
+  v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+  float ss = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) { ss += __shfl_xor_sync(~0u, ss, o); }
+  const float inv = rsqrtf(ss * (1.f / 128.f) + 1e-5f);
+  v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+  if (lnScale) {
+    const float4 sc = __ldg(reinterpret_cast<const float4*>(lnScale) + lane);
+    v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
+  }
+  if (lnOffset) {
+    const float4 of = __ldg(reinterpret_cast<const float4*>(lnOffset) + lane);
+    v.x += of.x; v.y += of.y; v.z += of.z; v.w += of.w;
+  }
+  const int c0 = lane * 4;
+  const float* w0 = W + (c0 + 0) * 3;
+  const float* w1 = W + (c0 + 1) * 3;
+  const float* w2 = W + (c0 + 2) * 3;
+  const float* w3 = W + (c0 + 3) * 3;
+  float d0 = fmaf(v.w, __ldg(w3 + 0), fmaf(v.z, __ldg(w2 + 0), fmaf(v.y, __ldg(w1 + 0), v.x * __ldg(w0 + 0))));
+  float d1 = fmaf(v.w, __ldg(w3 + 1), fmaf(v.z, __ldg(w2 + 1), fmaf(v.y, __ldg(w1 + 1), v.x * __ldg(w0 + 1))));
+  float d2 = fmaf(v.w, __ldg(w3 + 2), fmaf(v.z, __ldg(w2 + 2), fmaf(v.y, __ldg(w1 + 2), v.x * __ldg(w0 + 2))));
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    d0 += __shfl_xor_sync(~0u, d0, o);
+    d1 += __shfl_xor_sync(~0u, d1, o);
+    d2 += __shfl_xor_sync(~0u, d2, o);
+  }
+  if (lane == 0) {
+    const float l2 = __ldg(level + 2), l3 = __ldg(level + 3);
+    const size_t base = (size_t)a * 3;
+    xDenoised[base + 0] = fmaf(l2, __ldg(xNoisy + base + 0), l3 * d0);
+    xDenoised[base + 1] = fmaf(l2, __ldg(xNoisy + base + 1), l3 * d1);
+    xDenoised[base + 2] = fmaf(l2, __ldg(xNoisy + base + 2), l3 * d2);
+  }
 }
 __global__ void addRowK(float* __restrict__ x, const float* __restrict__ row, size_t rows, int C,
                         const float* __restrict__ base = nullptr) {
@@ -180,21 +348,22 @@ template <class TY = float>
 __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
                        const float* __restrict__ sh, TY* __restrict__ out, size_t T, int C, int ld,
                        const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
-                       const float* __restrict__ ogb = nullptr) {
+                       const float* __restrict__ ogb = nullptr, int T0 = 0) {
   __shared__ float4 sx4[256];
   __shared__ float stats[2];
   float* sx = reinterpret_cast<float*>(sx4);
   size_t row = blockIdx.x;
+  size_t grow = T0 ? (row % (size_t)T0) : row;
   float* xr = a + row * C;
   int tid = threadIdx.x;
   constexpr uintptr_t outAlign = std::is_same_v<TY, half> ? 7 : 15;
-  if (C == 768 && (((uintptr_t)xr | (uintptr_t)(g + row * ld) | (uintptr_t)gb | (uintptr_t)(sh + row * ld) | (uintptr_t)o | (uintptr_t)(og ? og + row * ld : nullptr) | (uintptr_t)ogb) & 15) == 0 && ((uintptr_t)(out + row * 768) & outAlign) == 0) {
+  if (C == 768 && (((uintptr_t)xr | (uintptr_t)(g + grow * ld) | (uintptr_t)gb | (uintptr_t)(sh + grow * ld) | (uintptr_t)o | (uintptr_t)(og ? og + grow * ld : nullptr) | (uintptr_t)ogb) & 15) == 0 && ((uintptr_t)(out + row * 768) & outAlign) == 0) {
     float4 x4, g4, gb4, sh4;
     if (tid < 192) {
       x4 = __ldg(reinterpret_cast<const float4*>(xr) + tid);
       if (o) {
         float4 o4 = __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);
-        float4 og4 = __ldg(reinterpret_cast<const float4*>(og + row * ld) + tid);
+        float4 og4 = __ldg(reinterpret_cast<const float4*>(og + grow * ld) + tid);
         float4 ogb4 = __ldg(reinterpret_cast<const float4*>(ogb) + tid);
         x4.x = __fadd_rn(x4.x, __fmul_rn(o4.x, 1.f / (1.f + expf(-(og4.x + ogb4.x)))));
         x4.y = __fadd_rn(x4.y, __fmul_rn(o4.y, 1.f / (1.f + expf(-(og4.y + ogb4.y)))));
@@ -202,9 +371,9 @@ __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const
         x4.w = __fadd_rn(x4.w, __fmul_rn(o4.w, 1.f / (1.f + expf(-(og4.w + ogb4.w)))));
         reinterpret_cast<float4*>(xr)[tid] = x4;
       }
-      g4 = __ldg(reinterpret_cast<const float4*>(g + row * ld) + tid);
+      g4 = __ldg(reinterpret_cast<const float4*>(g + grow * ld) + tid);
       gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
-      sh4 = __ldg(reinterpret_cast<const float4*>(sh + row * ld) + tid);
+      sh4 = __ldg(reinterpret_cast<const float4*>(sh + grow * ld) + tid);
       sx4[tid] = x4;
     }
     __syncthreads();
@@ -245,7 +414,7 @@ __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const
   }
   if (o) {
     for (int c = tid; c < C; c += blockDim.x) {
-      float ov = __fmul_rn(o[row * C + c], 1.f / (1.f + expf(-(og[row * ld + c] + ogb[c]))));
+      float ov = __fmul_rn(o[row * C + c], 1.f / (1.f + expf(-(og[grow * ld + c] + ogb[c]))));
       xr[c] = __fadd_rn(xr[c], ov);
     }
     __syncthreads();
@@ -264,24 +433,34 @@ __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const
   float mean = stats[0], inv = stats[1];
   for (int c = tid; c < C; c += blockDim.x) {
     float n = __fmul_rn(xr[c] - mean, inv);
-    size_t gi = row * ld + c;
+    size_t gi = grow * ld + c;
     float val = __fadd_rn(n / (1.f + expf(-(g[gi] + gb[c]))), sh[gi]);
     if constexpr (std::is_same_v<TY, half>) out[row * C + c] = __float2half(val);
     else out[row * C + c] = val;
   }
 }
 // a[t] += x[t] * sigmoid(g + gb): sigmoidMulK then addK in one pass, with their two roundings (no contraction)
+// four of G's projections at (row, 4 tid): f32, or (GH) f16 as the step's projection GEMMs write them on the fast path (gHalf)
+template <bool GH> __device__ __forceinline__ float4 gLoad4(const float* g, size_t row, int ld, int tid) {
+  if constexpr (GH) {
+    const uint2 u = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const half*>(g) + row * ld) + tid);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+  } else return __ldg(reinterpret_cast<const float4*>(g + row * ld) + tid);
+}
+template <bool GH = false, bool XH = false>
 __global__ void gateAddK(float* __restrict__ a, const float* __restrict__ x, const float* __restrict__ g,
-                         const float* __restrict__ gb, size_t T, int C, int ld) {
+                         const float* __restrict__ gb, size_t T, int C, int ld, size_t T0 = 0) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (ld & 3) == 0 && (((uintptr_t)a | (uintptr_t)x | (uintptr_t)g | (uintptr_t)gb) & 15) == 0) {
-    int c4 = C >> 2, ld4 = ld >> 2;
+    int c4 = C >> 2;
     size_t n4 = T * (size_t)c4;
     if (t >= n4) return;
     unsigned u = (unsigned)t, uc = (unsigned)c4, r = (c4 == 192) ? (u / 192u) : (u / uc), c = u - r * uc;
+    size_t gr = T0 ? ((size_t)r % T0) : (size_t)r;
     float4 av = reinterpret_cast<const float4*>(a)[t];
-    float4 xv = __ldg(reinterpret_cast<const float4*>(x) + t);
-    float4 gv = __ldg(reinterpret_cast<const float4*>(g) + (size_t)r * ld4 + c);
+    float4 xv = XH ? gLoad4<true>(x, 0, 0, (int)t) : __ldg(reinterpret_cast<const float4*>(x) + t);   // (XH: the update f16)
+    float4 gv = gLoad4<GH>(g, gr, ld, (int)c);
     float4 gbv = __ldg(reinterpret_cast<const float4*>(gb) + c);
     reinterpret_cast<float4*>(a)[t] = make_float4(
         __fadd_rn(av.x, __fmul_rn(xv.x, 1.f / (1.f + expf(-(gv.x + gbv.x))))),
@@ -302,7 +481,8 @@ __global__ void gateAddK(float* __restrict__ a, const float* __restrict__ x, con
   } else {
     r = t / C; c = (int)(t % C);
   }
-  float o = __fmul_rn(__ldg(x + t), 1.f / (1.f + expf(-(__ldg(g + r * (size_t)ld + c) + __ldg(gb + c)))));
+  size_t gr = T0 ? (r % T0) : r;
+  float o = __fmul_rn(__ldg(x + t), 1.f / (1.f + expf(-(__ldg(g + gr * (size_t)ld + c) + __ldg(gb + c)))));
   a[t] = __fadd_rn(a[t], o);
 }
 __global__ void sigmoidMulK(float* __restrict__ x, const float* __restrict__ g, const float* __restrict__ gb, size_t T, int C, int ld) {   // x *= sigmoid(g (+ gb))
@@ -494,7 +674,7 @@ __global__ void halfToFloatK(const half* __restrict__ x, float* __restrict__ y, 
   if (t < n) y[t] = __half2float(x[t]);
 }
 __global__ void gatherTokensK(const float* __restrict__ perToken, const int* __restrict__ atomToToken,
-                              const float* __restrict__ mask, float* __restrict__ q, int A, int C) {
+                              const float* __restrict__ mask, float* __restrict__ q, int A, int C, int A0 = 0, int T0 = 0) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0 && (((uintptr_t)perToken | (uintptr_t)q) & 15) == 0) {
     int c4 = C >> 2;
@@ -502,16 +682,18 @@ __global__ void gatherTokensK(const float* __restrict__ perToken, const int* __r
     if (t >= n4) return;
     int a = (c4 == 32) ? (int)(t >> 5) : (int)(t / (size_t)c4);
     int c = (c4 == 32) ? (int)(t & 31) : (int)(t % (size_t)c4);
-    int token = __ldg(mask + a) != 0.f ? __ldg(atomToToken + a) : 0;
+    int s = A0 ? (a / A0) : 0, al = A0 ? (a % A0) : a;
+    int token = __ldg(mask + al) != 0.f ? __ldg(atomToToken + al) : 0;
     float4 qv = reinterpret_cast<const float4*>(q)[t];
-    float4 pv = __ldg(reinterpret_cast<const float4*>(perToken + (size_t)token * C) + c);
+    float4 pv = __ldg(reinterpret_cast<const float4*>(perToken + ((size_t)s * T0 + token) * C) + c);
     reinterpret_cast<float4*>(q)[t] = make_float4(qv.x + pv.x, qv.y + pv.y, qv.z + pv.z, qv.w + pv.w);
     return;
   }
   if (t >= (size_t)A * C) return;
   int a = (int)(t / C), c = (int)(t % C);
-  int token = mask[a] != 0.f ? atomToToken[a] : 0;
-  q[t] += perToken[(size_t)token * C + c];
+  int s = A0 ? (a / A0) : 0, al = A0 ? (a % A0) : a;
+  int token = mask[al] != 0.f ? atomToToken[al] : 0;
+  q[t] += perToken[((size_t)s * T0 + token) * C + c];
 }
 __global__ void edmCombineK(const float* xNoisy, const float* r, float* out, const float* level, int n) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -541,6 +723,7 @@ struct Denoiser {
   float* sBase = nullptr;         // precomputed LN(s_inputs; sInputNorm) @ sProjection [T, Ct]
   float* encMod = nullptr;        // precomputed silu(c0) @ adaln for diffusionAtomEncoder blocks [atomBlocks, A, 6*Ca]
   float* decMod = nullptr;        // precomputed silu(c0) @ adaln for diffusionAtomDecoder blocks [atomBlocks, A, 6*Ca]
+  bool modHalf = false;           // encMod / decMod and atom attnOut / ffnDown stored in f16 (half the bytes -> fits in L2)
 };
 
 // Build folded wAda [Ct, 4*nb*Ct] (row r scaled by singleScale_{m/2}[r]) and stacked wOut [Ct, 2*nb*Ct].
@@ -729,8 +912,9 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     d.sBase = dalloc((size_t)T * d.Ct);
     size_t acVec = (Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca;
     size_t modStride = (size_t)A * 6 * Ca;
-    d.encMod = dalloc(ab * modStride);
-    d.decMod = dalloc(ab * modStride);
+    d.modHalf = GEMM16 && Ca == 128;
+    d.encMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
+    d.decMod = dalloc(d.modHalf ? (ab * modStride + 1) / 2 : ab * modStride);
     if (GEMM16) {
       float* sn = scratch<float>("dc.sn", (size_t)T * d.Si);
       layerNorm(sInputs, sn, T, d.Si, F("diffusion/sInputNorm/scale"), F("diffusion/sInputNorm/offset"));
@@ -738,8 +922,13 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
       half* sch = scratch<half>("atom.siluh", (size_t)A * Ca);
       siluK<half><<<blocks(acVec), 256, 0, STREAM>>>(d.atoms.c0, sch, (size_t)A * Ca);
       for (int b = 0; b < ab; ++b) {
-        gemmHPre(sch, Fh("diffusionAtomEncoder/blocks/" + std::to_string(b) + "/adaln"), d.encMod + b * modStride, A, Ca, 6 * Ca);
-        gemmHPre(sch, Fh("diffusionAtomDecoder/blocks/" + std::to_string(b) + "/adaln"), d.decMod + b * modStride, A, Ca, 6 * Ca);
+        if (d.modHalf) {
+          ltGemm(sch, Fh("diffusionAtomEncoder/blocks/" + std::to_string(b) + "/adaln"), reinterpret_cast<half*>(d.encMod) + b * modStride, true, A, Ca, 6 * Ca, nullptr, false, 0.f);
+          ltGemm(sch, Fh("diffusionAtomDecoder/blocks/" + std::to_string(b) + "/adaln"), reinterpret_cast<half*>(d.decMod) + b * modStride, true, A, Ca, 6 * Ca, nullptr, false, 0.f);
+        } else {
+          gemmHPre(sch, Fh("diffusionAtomEncoder/blocks/" + std::to_string(b) + "/adaln"), d.encMod + b * modStride, A, Ca, 6 * Ca);
+          gemmHPre(sch, Fh("diffusionAtomDecoder/blocks/" + std::to_string(b) + "/adaln"), d.decMod + b * modStride, A, Ca, 6 * Ca);
+        }
         for (const char* pfx : {"diffusionAtomEncoder/blocks/", "diffusionAtomDecoder/blocks/"}) {
           std::string B = std::string(pfx) + std::to_string(b) + "/";
           Wh(concatColumns("f/" + B + "qkvg~", Ca, {{"f/" + B + "qkv", 3 * Ca, false}, {"f/" + B + "attnGate", Ca, false}}));
@@ -821,15 +1010,21 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
     gemmHPre(d.snScaledH, d.wAda, d.G, T, Ct, 4 * nb * Ct, 0.f, 1.f, Ct, d.entries * Ct);
     gemmHPre(d.snScaledH, d.wOut, d.G, T, Ct, 2 * nb * Ct, 0.f, 1.f, Ct, d.entries * Ct);
     gemmHPre(d.snScaledH, Fh("diffusion/singleToToken"), d.single, T, Ct, Ct);
-    if (d.flashBias) gemmHPre(d.snScaledH, Wh("f/diffusion/tokenBlocks/0/attention/qkvg~"), d.G, T, Ct, 4 * Ct);
+    if (d.flashBias) { if ((Ct & 7) == 0) ltGemm(d.snScaledH, Wh("f/diffusion/tokenBlocks/0/attention/qkvg~"), d.G, true, T, Ct, 4 * Ct, nullptr, false, 0.f); else gemmHPre(d.snScaledH, Wh("f/diffusion/tokenBlocks/0/attention/qkvg~"), d.G, T, Ct, 4 * Ct); }
     gemmHPre(d.snScaledH, Fh("diffusion/tokenBlocks/0/transition/swishWeights"), d.G, T, Ct, 2 * Hd);
     gemmHPre(xh, Fh("diffusion/tokenBlocks/0/transition/outWeights"), d.single, T, Hd, Ct);
     gemmHPre(xh, Fh("diffusion/sTransitions/0/outProjection"), d.single, T, Hd, Ct, 1.f);
     gemmHPre(d.snScaledH, Fh("diffusionAtomDecoder/tokenToAtom"), d.G, T, Ct, Ca);
     gemmHPre(xh, Wh("f/diffusionAtomEncoder/blocks/0/qkvg~"), d.G, A, Ca, 4 * Ca);
-    gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, A, Ca, Ca);
-    gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
-    gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, A, Ah, Ca);
+    if (d.modHalf && (Ah & 7) == 0) {
+      ltGemm(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, true, A, Ca, Ca, nullptr, false, 0.f);
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
+      ltGemm(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, true, A, Ah, Ca, nullptr, false, 0.f);
+    } else {
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/attnOut"), d.G, A, Ca, Ca);
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnUp"), d.G, A, Ca, 2 * Ah);
+      gemmHPre(xh, Fh("diffusionAtomEncoder/blocks/0/ffnDown"), d.G, A, Ah, Ca);
+    }
   }
   d.level = dalloc(4);
   CK(cudaStreamSynchronize(STREAM));
@@ -840,21 +1035,45 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
 inline void conditioningSingle(const Denoiser& d, float* single) {
   int T = d.T, Ct = d.Ct;
   int nf = (int)M.len("f/diffusion/fourier/weights");
-  float* four = scratch<float>("dc.fourier", nf); float* noise = scratch<float>("dc.noise", Ct);
-  fourierK<<<blocks(nf), 256, 0, STREAM>>>(F("diffusion/fourier/weights"), F("diffusion/fourier/offsets"), d.level, four, nf);
-  layerNorm(four, four, 1, nf, F("diffusion/noiseNorm/scale"), F("diffusion/noiseNorm/offset"));
-  gemm(four, F("diffusion/noiseProjection"), noise, 1, nf, Ct);
+  float* noise = scratch<float>("dc.noise", Ct);
+  if (nf <= 1024 && Ct == 768) {
+    noiseEmbed768K<<<96, 128, 0, STREAM>>>(
+        F("diffusion/fourier/weights"), F("diffusion/fourier/offsets"), d.level,
+        F("diffusion/noiseNorm/scale"), F("diffusion/noiseNorm/offset"),
+        F("diffusion/noiseProjection"), noise, nf);
+  } else if (nf <= 1024) {
+    noiseEmbedK<<<(unsigned)((Ct + 63) / 64), 64, 0, STREAM>>>(
+        F("diffusion/fourier/weights"), F("diffusion/fourier/offsets"), d.level,
+        F("diffusion/noiseNorm/scale"), F("diffusion/noiseNorm/offset"),
+        F("diffusion/noiseProjection"), noise, nf, Ct);
+  } else {
+    float* four = scratch<float>("dc.fourier", nf);
+    fourierK<<<blocks(nf), 256, 0, STREAM>>>(F("diffusion/fourier/weights"), F("diffusion/fourier/offsets"), d.level, four, nf);
+    layerNorm(four, four, 1, nf, F("diffusion/noiseNorm/scale"), F("diffusion/noiseNorm/offset"));
+    gemm(four, F("diffusion/noiseProjection"), noise, 1, nf, Ct);
+  }
   addRowK<<<blocks((Ct & 3) == 0 ? (size_t)T * (Ct >> 2) : (size_t)T * Ct), 256, 0, STREAM>>>(single, noise, T, Ct, d.sBase);
   for (int l = 0; l < 2; ++l) transitionLayer(single, T, Ct, "diffusion/sTransitions/" + std::to_string(l) + "/");
 }
 
-// the single's projections for every token block, one batched GEMM
+// G f16: the step's projections written f16 by their GEMMs (half the 113 MB a step they were at 512 tokens) and read so by the fast
+// path's adaptive LayerNorm and gate - where that path is the one the token blocks take
+inline bool gHalf(const Denoiser& d) { return GEMM16 && d.Ct == 768 && d.wAda && d.wOut && d.flashBias; }
+// the single's projections for every token block, one batched GEMM. (f16 under --fp8 too, as every GEMM of this denoiser: WARP's e4m3
+// gate, widening and down projections took 0 - 60 ms off a five-sample H100 fold and moved the samples 2 - 3 A from --f32's at 400
+// tokens, where f16's are 0.1 - 0.5 away)
 inline void singleProjections(const Denoiser& d) {
   int T = d.T, C = d.Ct, n = 2 * d.tokenBlocks;
   const float one = 1.f, zero = 0.f;
   if (GEMM16 && C == 768 && d.wAda && d.wOut) {
     singlePrep3HK<<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
         d.single, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"), d.snScaledH, T);
+    if (gHalf(d)) {
+      half* gh = reinterpret_cast<half*>(d.G);
+      ltGemm(d.snScaledH, d.wAda, gh, true, T, C, 2 * n * C, nullptr, false, 0.f, C, d.entries * C);
+      ltGemm(d.snScaledH + (size_t)2 * T * C, d.wOut, gh + (size_t)2 * n * C, true, T, C, n * C, nullptr, false, 0.f, C, d.entries * C);
+      return;
+    }
     gemmHPre(d.snScaledH, d.wAda, d.G, T, C, 2 * n * C, 0.f, 1.f, C, d.entries * C);
     gemmHPre(d.snScaledH + (size_t)2 * T * C, d.wOut, d.G + (size_t)2 * n * C, T, C, n * C, 0.f, 1.f, C, d.entries * C);
     return;
@@ -867,30 +1086,34 @@ inline void singleProjections(const Denoiser& d) {
                          CUDA_R_32F, C, &zero, (void* const*)(d.ptrs + 2 * d.entries), CUDA_R_32F, d.entries * C,
                          d.entries, ct, FAST ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT));
 }
-template <bool HAS_O>
+template <bool HAS_O, bool GH = false, bool TANH = false, bool OH = false>
 __global__ void __launch_bounds__(192, 8)
 adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* __restrict__ gb,
               const float* __restrict__ sh, half* __restrict__ out, int ld,
               const float* __restrict__ o = nullptr, const float* __restrict__ og = nullptr,
-              const float* __restrict__ ogb = nullptr) {
+              const float* __restrict__ ogb = nullptr, int T0 = 0) {
   __shared__ float2 warpStat[6];
   size_t row = blockIdx.x;
+  size_t grow = T0 ? (row % (size_t)T0) : row;
   float* xr = a + row * 768;
+  auto sg = [](float v) {
+    if constexpr (TANH) { return sigmH(v); } else { return 1.f / (1.f + expf(-v)); }
+  };
   int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   float4 x4 = __ldg(reinterpret_cast<const float4*>(xr) + tid);
   if constexpr (HAS_O) {
-    float4 o4 = __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);
-    float4 og4 = __ldg(reinterpret_cast<const float4*>(og + row * ld) + tid);
+    float4 o4 = OH ? gLoad4<true>(o, row, 768, tid) : __ldg(reinterpret_cast<const float4*>(o + row * 768) + tid);   // (OH: the update f16, [T][768] halves)
+    float4 og4 = gLoad4<GH>(og, grow, ld, tid);
     float4 ogb4 = __ldg(reinterpret_cast<const float4*>(ogb) + tid);
-    x4.x = __fadd_rn(x4.x, __fmul_rn(o4.x, 1.f / (1.f + expf(-(og4.x + ogb4.x)))));
-    x4.y = __fadd_rn(x4.y, __fmul_rn(o4.y, 1.f / (1.f + expf(-(og4.y + ogb4.y)))));
-    x4.z = __fadd_rn(x4.z, __fmul_rn(o4.z, 1.f / (1.f + expf(-(og4.z + ogb4.z)))));
-    x4.w = __fadd_rn(x4.w, __fmul_rn(o4.w, 1.f / (1.f + expf(-(og4.w + ogb4.w)))));
+    x4.x = __fadd_rn(x4.x, __fmul_rn(o4.x, sg(og4.x + ogb4.x)));
+    x4.y = __fadd_rn(x4.y, __fmul_rn(o4.y, sg(og4.y + ogb4.y)));
+    x4.z = __fadd_rn(x4.z, __fmul_rn(o4.z, sg(og4.z + ogb4.z)));
+    x4.w = __fadd_rn(x4.w, __fmul_rn(o4.w, sg(og4.w + ogb4.w)));
     reinterpret_cast<float4*>(xr)[tid] = x4;
   }
-  float4 g4 = __ldg(reinterpret_cast<const float4*>(g + row * ld) + tid);
+  float4 g4 = gLoad4<GH>(g, grow, ld, tid);
   float4 gb4 = __ldg(reinterpret_cast<const float4*>(gb) + tid);
-  float4 sh4 = __ldg(reinterpret_cast<const float4*>(sh + row * ld) + tid);
+  float4 sh4 = gLoad4<GH>(sh, grow, ld, tid);
   float s = (x4.x + x4.y) + (x4.z + x4.w);
   float s2 = (x4.x * x4.x + x4.y * x4.y) + (x4.z * x4.z + x4.w * x4.w);
   #pragma unroll
@@ -904,10 +1127,10 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   float mean = ((w0.x + w1.x) + (w2.x + w3.x) + (w4.x + w5.x)) * (1.f / 768.f);
   float var = fmaxf(((w0.y + w1.y) + (w2.y + w3.y) + (w4.y + w5.y)) * (1.f / 768.f) - mean * mean, 0.f);
   float inv = rsqrtf(var + 1e-5f);
-  float y0 = __fadd_rn(((x4.x - mean) * inv) / (1.f + expf(-(g4.x + gb4.x))), sh4.x);
-  float y1 = __fadd_rn(((x4.y - mean) * inv) / (1.f + expf(-(g4.y + gb4.y))), sh4.y);
-  float y2 = __fadd_rn(((x4.z - mean) * inv) / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
-  float y3 = __fadd_rn(((x4.w - mean) * inv) / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
+  float y0 = TANH ? __fadd_rn(((x4.x - mean) * inv) * sg(g4.x + gb4.x), sh4.x) : __fadd_rn(((x4.x - mean) * inv) / (1.f + expf(-(g4.x + gb4.x))), sh4.x);
+  float y1 = TANH ? __fadd_rn(((x4.y - mean) * inv) * sg(g4.y + gb4.y), sh4.y) : __fadd_rn(((x4.y - mean) * inv) / (1.f + expf(-(g4.y + gb4.y))), sh4.y);
+  float y2 = TANH ? __fadd_rn(((x4.z - mean) * inv) * sg(g4.z + gb4.z), sh4.z) : __fadd_rn(((x4.z - mean) * inv) / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
+  float y3 = TANH ? __fadd_rn(((x4.w - mean) * inv) * sg(g4.w + gb4.w), sh4.w) : __fadd_rn(((x4.w - mean) * inv) / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
   __half2 h0 = __floats2half2_rn(y0, y1);
   __half2 h1 = __floats2half2_rn(y2, y3);
   reinterpret_cast<uint2*>(out + row * 768)[tid] =
@@ -916,62 +1139,127 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift, the projections from G
 template <class TY = float>
 inline void adaLN(const Denoiser& d, float* a, TY* out, int e, const std::string& B,
-                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr) {
-  int T = d.T, C = d.Ct, ld = d.entries * C;
+                  const float* o = nullptr, const float* og = nullptr, const float* ogb = nullptr, bool oHalf = false,
+                  int S = 1) {
+  int T1 = d.T, T = S * T1, T0 = S > 1 ? T1 : 0, C = d.Ct, ld = d.entries * C;
   if constexpr (std::is_same_v<TY, half>) {
     if (C == 768) {
+      // (G f16 - gHalf: an entry is C halves, so the f32-typed pointers sit at half the byte offset)
+      if (gHalf(d)) {
+        auto hp = [&](const float* q) { return reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (q - d.G)); };
+        if (o && oHalf) adaLNHalf768K<true, true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
+        else if (o) adaLNHalf768K<true, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, o, hp(og), ogb, T0);
+        else adaLNHalf768K<false, true, true><<<(unsigned)T, 192, 0, STREAM>>>(a, hp(d.G + (size_t)e * C), F(B + "gateBias"), hp(d.G + (size_t)(e + 1) * C), out, ld, nullptr, nullptr, nullptr, T0);
+        return;
+      }
       if (o)
         adaLNHalf768K<true><<<(unsigned)T, 192, 0, STREAM>>>(a, d.G + (size_t)e * C, F(B + "gateBias"), d.G + (size_t)(e + 1) * C,
-                                                             out, ld, o, og, ogb);
+                                                             out, ld, o, og, ogb, T0);
       else
         adaLNHalf768K<false><<<(unsigned)T, 192, 0, STREAM>>>(a, d.G + (size_t)e * C, F(B + "gateBias"), d.G + (size_t)(e + 1) * C,
-                                                              out, ld);
+                                                              out, ld, nullptr, nullptr, nullptr, T0);
       return;
     }
   }
   adaLNK<TY><<<(unsigned)T, 256, 0, STREAM>>>(a, d.G + (size_t)e * C, F(B + "gateBias"), d.G + (size_t)(e + 1) * C,
-                                              out, T, C, ld, o, og, ogb);
+                                              out, T, C, ld, o, og, ogb, T0);
 }
 
-inline void tokenBlock(const Denoiser& d, float* a, int b) {
-  int T = d.T, C = d.Ct, Hh = d.heads, D = C / Hh, ld = d.entries * C, nb = d.tokenBlocks;
+// The token blocks' projections on this repo's own Hopper GEMMs (af3/src/dgemm90.cuh; the shapes af3's denoiser takes them at) for cuBLASLt's: f16
+// rows summed in f32, the same bytes. H100, 5 samples, 134 steps: -3.7% of the sampler at 200 tokens, -6.0% at 400, -3.0% at 600, -2.1% at 800;
+// +1% at 1,000, so up to 4,096 rows (tokens x samples). False: not this shape, card or length. Off: --define=LF_EF2_TOK_GEMM=0
+#ifndef LF_EF2_TOK_GEMM
+#define LF_EF2_TOK_GEMM 1
+#endif
+inline bool tokGemm90(int M, const half* y) { return LF_EF2_TOK_GEMM && hopperKernels() && M >= 64 && M <= 4096 && ((uintptr_t)y & 15) == 0; }
+inline bool tokProj90(const half* x, const half* w, half* y, int M, int K, int N) {
+  if (!tokGemm90(M, y) || N != 768 || (K != 768 && K != 1536)) return false;
+  const half* km = ptc::kMajor(w, K, N);
+  if (K == 1536 && M > 1216 && M <= 1368) dgemm90::launchF16Ct<1, 152, 8, 1, false, 1536>(x, km, y, M, N, K, 1.f, false);
+  else if (K == 1536 && M > 2160 && M <= 2736) dgemm90::launchF16Ct<2, 144, 6, 1, false, 1536>(x, km, y, M, N, K, 1.f, false);
+  else dgemm90::launchF16ZeroY192Out(x, km, y, M, N, K, 1.f, false);
+  return true;
+}
+inline bool tokQkvg90(const half* x, const half* w, half* y, int M, int K, int N) {     // (past useF16Qkv's 1,024 rows)
+  if (!tokGemm90(M, y) || K != 768 || N != 3072 || M <= 1024) return false;
+  dgemm90::launchF16ZeroY192(x, ptc::kMajor<true>(w, K, N), y, M, N, K);
+  return true;
+}
+
+inline void tokenBlock(const Denoiser& d, float* a, int b, int S = 1) {
+  int T1 = d.T, T = S * T1, T0 = S > 1 ? T1 : 0, C = d.Ct, Hh = d.heads, D = C / Hh, ld = d.entries * C, nb = d.tokenBlocks;
   size_t tcVec = (C & 3) == 0 ? (size_t)T * (C >> 2) : (size_t)T * C;
   std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/";
   float* o = scratch<float>("tb.o", (size_t)T * C);
   if (GEMM16 && d.flashBias) {
     half* xh = scratch<half>("tb.xh", (size_t)T * C);
+    // oH: the block's two updates (the attention's and the transition's output projections) written f16 by their GEMMs and read so
+    // by the adaptive LayerNorm's fused residual add - f32 rows before
+    const bool oH = gHalf(d) && (C & 7) == 0 && ((int)dimOf("f/" + B + "transition/outWeights", 0) & 7) == 0;
     if (b == 0) {
-      adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/");
+      adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/", nullptr, nullptr, nullptr, false, S);
     } else {
       std::string Bp = "diffusion/tokenBlocks/" + std::to_string(b - 1) + "/";
       adaLN<half>(d, a, xh, 4 * b, B + "attention/adaln/",
-                  o, d.G + (size_t)(4 * nb + 2 * (b - 1) + 1) * C, F(Bp + "transition/outGateBias"));
+                  o, d.G + (size_t)(4 * nb + 2 * (b - 1) + 1) * C, F(Bp + "transition/outGateBias"), oH, S);
     }
     std::string wq = concatColumns("f/" + B + "attention/qkvg~", C, {{"f/" + B + "attention/queryWeights", C, false},
                                                                      {"f/" + B + "attention/kvWeights", 2 * C, false},
                                                                      {"f/" + B + "attention/gateWeights", C, false}});
-    float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
-    gemmHPre(xh, Wh(wq), qkvg, T, C, 4 * C);
+    // (the projection written f16 by the GEMM itself: it was f32 rows and a conversion pass, 2.7 us a block of every step)
     half* qh = scratch<half>("tb.qkvgh", (size_t)(T + 128) * 4 * C);    // (padding: the last query block's rows)
-    toHalfRowsK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(qkvg, qh, (size_t)T * 4 * C);
+    if (dgemm90::useF16Qkv(T, C, 4 * C)) dgemm90::runF16Qkv(xh, ptc::kMajor(Wh(wq), C, 4 * C), qh, T);
+    else if (tokQkvg90(xh, Wh(wq), qh, T, C, 4 * C)) {}
+    else if ((C & 7) == 0) ltGemm(xh, Wh(wq), qh, true, T, C, 4 * C, nullptr, false, 0.f);
+    else {
+      float* qkvg = scratch<float>("tb.qkvg", (size_t)T * 4 * C);
+      gemmHPre(xh, Wh(wq), qkvg, T, C, 4 * C);
+      toHalfRowsK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(qkvg, qh, (size_t)T * 4 * C);
+    }
     mg::Shared* ohS = EF2_QROWS ? &mg::shared("ef2.tok.oh", (size_t)T * C * 2) : nullptr;
     half* oh = ohS ? (half*)ohS->local : scratch<half>("tb.oh", (size_t)T * C);
     if (EF2_QROWS) { FLASH_QLO = EF2_QLO; FLASH_QHI = EF2_QLO + EF2_QROWS; FLASH_BIAS_ROWS = EF2_QROWS; }
-    flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T, Hh, D, 0, 1, false, 1.f / sqrtf((float)D),
+    flashGrid<half>(qh, (const half*)d.biases[b], d.stride, nullptr, oh, T1, Hh, D, 0, S, false, 1.f / sqrtf((float)D),
                     F(B + "attention/queryBias"));
     FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
     if (ohS) mg::allGather(*ohS, (size_t)EF2_QLO * C * 2, (size_t)EF2_QROWS * C * 2);   // (every rank's query rows)
-    gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
+    if (oH && dgemm90::useF16Out(T, C, C))
+      dgemm90::runF16Out(oh, ptc::kMajor(Fh(B + "attention/outWeights"), C, C), reinterpret_cast<half*>(o), T);
+    else if (oH && tokProj90(oh, Fh(B + "attention/outWeights"), reinterpret_cast<half*>(o), T, C, C)) {}
+    else if (oH) ltGemm(oh, Fh(B + "attention/outWeights"), o, true, T, C, C, nullptr, false, 0.f);
+    else gemmHPre(oh, Fh(B + "attention/outWeights"), o, T, C, C);
     adaLN<half>(d, a, xh, 4 * b + 2, B + "transition/adaln/",
-                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"));
+                o, d.G + (size_t)(4 * nb + 2 * b) * C, F(B + "attention/outGateBias"), oH, S);
     int Hd = (int)dimOf("f/" + B + "transition/outWeights", 0);
-    float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
     half* gh = scratch<half>("tb.gatedh", (size_t)T * Hd);
-    gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
-    swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
-    gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
-    if (b + 1 == nb)
-      gateAddK<<<blocks(tcVec), 256, 0, STREAM>>>(a, o, d.G + (size_t)(4 * nb + 2 * b + 1) * C, F(B + "transition/outGateBias"), T, C, ld);
+    if (oH && upsw90::useF16(T, C, Hd)) {
+      const half* wUp = upsw90::packUpW16(Fh(B + "transition/swishWeights"), C, Hd);
+      upsw90::runF16(xh, wUp, gh, T, C, Hd);
+      if (!tokProj90(gh, Fh(B + "transition/outWeights"), reinterpret_cast<half*>(o), T, Hd, C))
+        ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
+    } else {
+      float* w = scratch<float>("tb.wide", (size_t)T * 2 * Hd);
+      // (the widening f16 from its GEMM and SwiGLU from f16, where it was f32 rows: half their bytes)
+      if ((Hd & 7) == 0 && (C & 7) == 0) {
+        half* wh = reinterpret_cast<half*>(w);
+        ltGemm(xh, Fh(B + "transition/swishWeights"), wh, true, T, C, 2 * Hd, nullptr, false, 0.f);
+        swigluRowsH8K<<<blocks((size_t)T * (Hd >> 3)), 256, 0, STREAM>>>(wh, gh, T, Hd);
+      } else {
+      gemmHPre(xh, Fh(B + "transition/swishWeights"), w, T, C, 2 * Hd);
+      swigluK<half><<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, gh, T, Hd);
+      }
+      if (oH) ltGemm(gh, Fh(B + "transition/outWeights"), o, true, T, Hd, C, nullptr, false, 0.f);
+      else gemmHPre(gh, Fh(B + "transition/outWeights"), o, T, Hd, C);
+    }
+    if (b + 1 == nb) {
+      if (oH && (C & 3) == 0 && (ld & 3) == 0)
+        gateAddK<true, true><<<blocks(tcVec), 256, 0, STREAM>>>(a, o, reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (size_t)(4 * nb + 2 * b + 1) * C),
+                                                               F(B + "transition/outGateBias"), T, C, ld, (size_t)T0);
+      else if (gHalf(d) && (C & 3) == 0 && (ld & 3) == 0)
+        gateAddK<true><<<blocks(tcVec), 256, 0, STREAM>>>(a, o, reinterpret_cast<const float*>(reinterpret_cast<const half*>(d.G) + (size_t)(4 * nb + 2 * b + 1) * C),
+                                                         F(B + "transition/outGateBias"), T, C, ld, (size_t)T0);
+      else gateAddK<false><<<blocks(tcVec), 256, 0, STREAM>>>(a, o, d.G + (size_t)(4 * nb + 2 * b + 1) * C, F(B + "transition/outGateBias"), T, C, ld, (size_t)T0);
+    }
     return;
   }
   float* x = scratch<float>("tb.x", (size_t)T * C);
@@ -1030,49 +1318,81 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
   swigluK<<<blocks((Hd & 3) == 0 ? (size_t)T * (Hd >> 2) : (size_t)T * Hd), 256, 0, STREAM>>>(w, g, T, Hd);
   gemm(g, F(B + "transition/outWeights"), o, T, Hd, C);
   if (b + 1 == nb)
-    gateAddK<<<blocks(tcVec), 256, 0, STREAM>>>(a, o, d.G + (size_t)(4 * nb + 2 * b + 1) * C, F(B + "transition/outGateBias"), T, C, ld);
+    gateAddK<false><<<blocks(tcVec), 256, 0, STREAM>>>(a, o, d.G + (size_t)(4 * nb + 2 * b + 1) * C, F(B + "transition/outGateBias"), T, C, ld);
 }
 
 // one denoiser call: x_noisy [A, 3] at the noise level in d.level -> x_denoised [A, 3]; nothing here
 // reads the host, so the sampler captures it once and replays it at every level
-inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false) {
+// DN_PART: 0 the whole step; 1 the level's conditioning alone - it reads the level and the trunk, not the coordinates, so
+// every sample of a step shares it; 2 a sample's own part alone (sampler.cuh's sampleMany: one conditioning, then the
+// samples side by side)
+inline LF_TLS int DN_PART = 0;
+inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false, int S = 1) {
   struct Restore { bool was = GEMM16; ~Restore() { GEMM16 = was; } } restore;
   GEMM16 = FAST;
-  int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
+  const int T1 = d.T, A1 = d.A, T = S * T1, A = S * A1, Ct = d.Ct;
+  const int T0 = S > 1 ? T1 : 0, A0 = S > 1 ? A1 : 0;
+  const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
-  conditioningSingle(d, single);
-  singleProjections(d);
-  if (check) checkOracle("diffusion conditioning single", single, (size_t)T * Ct, "o/cond/single");
-  float* r6 = scratch<float>("dn.r6", (size_t)A * 6);
-  coordsInputK<float><<<blocks((size_t)A * 6), 256, 0, STREAM>>>(xNoisy, d.level, r6, A);
+  // The step's conditioning on a second stream (Side) beside the atom encoder (byte-identical, RTXPRO6000 980bc43 / GH200 3d5aa03)
+#ifndef LF_EF2_FORK
+#define LF_EF2_FORK 1      // (build.sh --define=LF_EF2_FORK=0: the one-stream control)
+#endif
+  constexpr int forkOn = LF_EF2_FORK;
+  const bool fork = DN_PART == 0 && sideForCapture(forkOn && !check && GEMM16 && Ct == 768 && gHalf(d));
+  if (fork) {
+    CK(cudaEventRecord(sideStream().ev[0], STREAM));
+    Side side(sideStream().ev[0], sideStream().ev[1]);
+    conditioningSingle(d, single);
+    singleProjections(d);
+    side.join(false);
+  } else if (DN_PART != 2) {
+    conditioningSingle(d, single);
+    singleProjections(d);
+  }
+  if (DN_PART == 1) return;
+  if (check) checkOracle("diffusion conditioning single", single, (size_t)T1 * Ct, "o/cond/single");
   float* q = scratch<float>("dn.q", (size_t)A * Ca);
-  gemm(r6, F("diffusionAtomEncoder/coordsLinear"), q, A, 6, Ca);
-  addK<<<blocks((Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca), 256, 0, STREAM>>>(q, d.atoms.c0, (size_t)A * Ca);
-  swaStack(ac, q, d.atoms.c0, "diffusionAtomEncoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.encMod);
+  if ((Ca & 3) == 0) {
+    coordsLinearAddK<<<blocks((size_t)A * (Ca >> 2)), 256, 0, STREAM>>>(
+        xNoisy, d.level, F("diffusionAtomEncoder/coordsLinear"), d.atoms.c0, q, A, Ca, A0);
+  } else {
+    float* r6 = scratch<float>("dn.r6", (size_t)A * 6);
+    coordsInputK<float><<<blocks((size_t)A * 6), 256, 0, STREAM>>>(xNoisy, d.level, r6, A);
+    gemm(r6, F("diffusionAtomEncoder/coordsLinear"), q, A, 6, Ca);
+    for (int s = 0; s < S; ++s)
+      addK<<<blocks((size_t)A1 * Ca), 256, 0, STREAM>>>(q + (size_t)s * A1 * Ca, d.atoms.c0, (size_t)A1 * Ca);
+  }
+  swaStack(ac, q, d.atoms.c0, "diffusionAtomEncoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.encMod, d.modHalf, S);
   float* tok = scratch<float>("dn.tok", (size_t)A * Ct);
-  float* st = scratch<float>("dn.st", (size_t)T * Ct);
+  float* st = scratch<float>("dn.st", (size_t)T1 * Ct);
   float* a = scratch<float>("dn.a", (size_t)T * Ct);
   if (GEMM16) {
     gemmH(q, Fh("diffusionAtomEncoder/toToken"), tok, A, Ca, Ct);
+    if (fork) CK(cudaStreamWaitEvent(STREAM, sideStream().ev[1], 0));
     if (Ct == 768 && d.wAda) {
-      const half* snStepH = d.snScaledH + (size_t)T * Ct;
-      gemmHPre(snStepH, Fh("diffusion/singleToToken"), st, T, Ct, Ct);
+      const half* snStepH = d.snScaledH + (size_t)T1 * Ct;
+      gemmHPre(snStepH, Fh("diffusion/singleToToken"), st, T1, Ct, Ct);
     } else {
-      half* snh = scratch<half>("dn.snh", (size_t)T * Ct);
-      layerNorm<half>(single, snh, T, Ct, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"));
-      gemmHPre(snh, Fh("diffusion/singleToToken"), st, T, Ct, Ct);
+      half* snh = scratch<half>("dn.snh", (size_t)T1 * Ct);
+      layerNorm<half>(single, snh, T1, Ct, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"));
+      gemmHPre(snh, Fh("diffusion/singleToToken"), st, T1, Ct, Ct);
     }
-    scatterMeanK<<<blocks((size_t)T * Ct), 256, 0, STREAM>>>(tok, ac.tokenStart, ac.tokenAtoms, ac.mask, a, T, Ct, Ct, true, st);
+    if (Ct == 768)
+      scatterMean768K<<<(unsigned)T, 192, 0, STREAM>>>(tok, ac.tokenStart, ac.tokenAtoms, ac.mask, a, T1, A1, S, true, st);
+    else
+      scatterMeanK<<<blocks((size_t)T * Ct), 256, 0, STREAM>>>(tok, ac.tokenStart, ac.tokenAtoms, ac.mask, a, T, Ct, Ct, true, st, T0, A0);
   } else {
     gemm(q, F("diffusionAtomEncoder/toToken"), tok, A, Ca, Ct);
     reluK<<<blocks((Ct & 3) == 0 ? (size_t)A * (Ct >> 2) : (size_t)A * Ct), 256, 0, STREAM>>>(tok, (size_t)A * Ct);
-    scatterMeanK<<<blocks((size_t)T * Ct), 256, 0, STREAM>>>(tok, ac.tokenStart, ac.tokenAtoms, ac.mask, a, T, Ct, Ct);
-    float* sn = scratch<float>("dn.sn", (size_t)T * Ct);
-    layerNorm(single, sn, T, Ct, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"));
-    gemm(sn, F("diffusion/singleToToken"), st, T, Ct, Ct);
-    addK<<<blocks((Ct & 3) == 0 ? (size_t)T * (Ct >> 2) : (size_t)T * Ct), 256, 0, STREAM>>>(a, st, (size_t)T * Ct);
+    scatterMeanK<<<blocks((size_t)T * Ct), 256, 0, STREAM>>>(tok, ac.tokenStart, ac.tokenAtoms, ac.mask, a, T, Ct, Ct, false, nullptr, T0, A0);
+    float* sn = scratch<float>("dn.sn", (size_t)T1 * Ct);
+    layerNorm(single, sn, T1, Ct, F("diffusion/stepNorm/scale"), F("diffusion/stepNorm/offset"));
+    gemm(sn, F("diffusion/singleToToken"), st, T1, Ct, Ct);
+    for (int s = 0; s < S; ++s)
+      addK<<<blocks((Ct & 3) == 0 ? (size_t)T1 * (Ct >> 2) : (size_t)T1 * Ct), 256, 0, STREAM>>>(a + (size_t)s * T1 * Ct, st, (size_t)T1 * Ct);
   }
-  for (int b = 0; b < d.tokenBlocks; ++b) tokenBlock(d, a, b);
+  for (int b = 0; b < d.tokenBlocks; ++b) tokenBlock(d, a, b, S);
   float* pt = scratch<float>("dn.pt", (size_t)T * Ca);
   if (GEMM16) {
     half* ah = scratch<half>("dn.ah", (size_t)T * Ct);
@@ -1082,12 +1402,18 @@ inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoi
     layerNorm(a, a, T, Ct, F("diffusion/tokenNorm/scale"), F("diffusion/tokenNorm/offset"));
     gemm(a, F("diffusionAtomDecoder/tokenToAtom"), pt, T, Ct, Ca);
   }
-  gatherTokensK<<<blocks((Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca), 256, 0, STREAM>>>(pt, Idev("atom_to_token"), ac.mask, q, A, Ca);
-  swaStack(ac, q, d.atoms.c0, "diffusionAtomDecoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.decMod);
-  layerNorm(q, q, A, Ca, F("diffusionAtomDecoder/norm/scale"), F("diffusionAtomDecoder/norm/offset"));
-  float* r = scratch<float>("dn.r", (size_t)A * 3);
-  gemm(q, F("diffusionAtomDecoder/outputLinear"), r, A, Ca, 3);
-  edmCombineK<<<blocks((size_t)A * 3), 256, 0, STREAM>>>(xNoisy, r, xDenoised, d.level, A * 3);
+  gatherTokensK<<<blocks((Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca), 256, 0, STREAM>>>(pt, Idev("atom_to_token"), ac.mask, q, A, Ca, A0, T0);
+  swaStack(ac, q, d.atoms.c0, "diffusionAtomDecoder", d.atomBlocks, DIFFUSION_HALF_WINDOW, d.decMod, d.modHalf, S);
+  if (Ca == 128) {
+    decoderOutEdm128K<<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(
+        q, F("diffusionAtomDecoder/norm/scale"), F("diffusionAtomDecoder/norm/offset"),
+        F("diffusionAtomDecoder/outputLinear"), xNoisy, d.level, xDenoised, A);
+  } else {
+    layerNorm(q, q, A, Ca, F("diffusionAtomDecoder/norm/scale"), F("diffusionAtomDecoder/norm/offset"));
+    float* r = scratch<float>("dn.r", (size_t)A * 3);
+    gemm(q, F("diffusionAtomDecoder/outputLinear"), r, A, Ca, 3);
+    edmCombineK<<<blocks((size_t)A * 3), 256, 0, STREAM>>>(xNoisy, r, xDenoised, d.level, A * 3);
+  }
 }
 inline void freeDenoiser(Denoiser& d) {
   CK(cudaStreamSynchronize(STREAM));
@@ -1102,7 +1428,7 @@ inline void setLevel(const Denoiser& d, float t) {
   NoiseLevel lv = noiseLevel(t, d.sigma);
   CK(cudaMemcpyAsync(d.level, lv.v, sizeof lv.v, cudaMemcpyHostToDevice, STREAM));
 }
-inline void denoise(const Denoiser& d, const float* xNoisy, float t, float* xDenoised, bool check = false) {
+inline void denoise(const Denoiser& d, const float* xNoisy, float t, float* xDenoised, bool check = false, int S = 1) {
   setLevel(d, t);
   denoiseAtLevel(d, xNoisy, xDenoised, check);
 }

@@ -18,38 +18,83 @@ constexpr int C = 128, NQ = 512, TM = 128;
 // shared memory: A [2 buffers][2 K-atoms][128 rows][128 B] 64 KB; B (the weight, K-major) [2 K-atoms][512 rows][128 B]
 // 128 KB; Bb (the bias weight) [2][16 rows][128 B] 4 KB; the store staging [2][8 KB]; LN scale/offset 1 KB; barriers
 
-// the K-major weight copies (Wq is C x NQ row-major), made once a weight
+// the K-major weight copies (Wq is C x NQ row-major), made once a weight - ON THE DEVICE: the copy was a download, a host loop and
+// an upload, ~350 us of a stalled queue a weight, and a fold's first pass makes some five hundred of them (the Hopper kernels'
+// resident weights: a cold AlphaFold 3 fold spent ~100 ms there, and a cold AlphaFold 2 fold lost to it what gin90 gained)
+// Round finite FP16 to (10 - dropBits) fraction bits (RN-even); dropBits=3 -> exact 7-bit BF16 mantissa.
+__device__ __forceinline__ half roundF16Drop(half h, int dropBits) {
+  if (dropBits <= 0) return h;
+  uint16_t u = *reinterpret_cast<const uint16_t*>(&h);
+  if ((u & 0x7c00u) == 0x7c00u) return h;
+  const uint16_t mask = (uint16_t)((1u << dropBits) - 1u);
+  const uint16_t halfStep = (uint16_t)(1u << (dropBits - 1));
+  uint16_t r = (uint16_t)((u + (halfStep - 1u) + ((u >> dropBits) & 1u)) & ~mask);
+  if ((r & 0x7c00u) == 0x7c00u) r = (uint16_t)(u & ~mask);
+  return *reinterpret_cast<const half*>(&r);
+}
+inline int f16WeightDropBits(int catBit) {
+#if defined(LF_AF3_MAIN_TU)
+  static const int wbits  = 6;
+  static const int wbitsD = 5;
+  static const int wmask  = 15;
+  const int wb = (catBit == 1 || catBit == 3) ? wbitsD : wbits;
+  if (wb <= 0 || wb >= 10 || !(wmask & (1 << catBit))) return 0;
+  if (!lfmath::allowApprox() || fp8TriHopper() || fp8Tensor() || fl90::PV_HACC_HOLD || fl90::PV_HACC_OFF) return 0;
+  return 10 - wb;
+#else
+  (void)catBit;
+  return 0;
+#endif
+}
+template <bool Perm32 = false>
+__global__ void kMajorK(const half* __restrict__ w, half* __restrict__ t, int K, int N, int dropBits = 0) {
+  const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= (unsigned)K * (unsigned)N) return;
+  const unsigned n = e / (unsigned)K, k = e - n * (unsigned)K;
+  const unsigned srcN = Perm32 ? ((n & ~31u) | (((n & 6u) << 2) | ((n >> 3) & 3u) << 1 | (n & 1u))) : n;
+  t[e] = roundF16Drop(w[(size_t)k * N + srcN], dropBits);
+}
+template <bool Perm32 = false>
 inline const half* kMajor(const half* w, int K, int N) {
   // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
-  static LF_TLS std::map<const half*, half*> made;
+  static LF_TLS std::map<std::tuple<const half*, bool, int>, half*> made;
+  static LF_TLS std::vector<half*> slabs;                  // (2 MB at a time: five hundred cudaMallocs were a cost of their own)
+  static LF_TLS size_t slabUsed = 0, slabSize = 0;         // (of the last slab, in halves)
+  static LF_TLS cudaStream_t side = nullptr;
   static LF_TLS bool hooked = false;
-  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : made) CK(cudaFreeAsync(p, STREAM)); made.clear(); }); hooked = true; }
-  auto it = made.find(w);
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { for (half* p : slabs) CK(cudaFreeAsync(p, STREAM)); slabs.clear(); slabUsed = slabSize = 0; made.clear(); });
+    hooked = true;
+  }
+  const int drop = f16WeightDropBits((K == 768 || N == 768) ? 3 : 0);
+  const auto key = std::make_tuple(w, Perm32, drop);
+  auto it = made.find(key);
   if (it != made.end()) return it->second;
   // (a call can come inside the trunk's graph capture: a pass that is captured is not always the first to meet the weight
   // - under a card short of room its blocks' sizes change pass to pass, and the path with them (9g2g, 536 tokens, boltz2
   // under --memory=14: "operation not permitted when stream is capturing"). There the copy is made outside the graph:
-  // on a stream of its own, waited for, with the thread's capture mode relaxed for the allocation and the waits.
+  // on a stream of its own, waited for, with the thread's capture mode relaxed for the allocation and the wait.
   // The weight it reads was written before the capture began)
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   CK(cudaStreamIsCapturing(STREAM, &cap));
   const bool capturing = cap != cudaStreamCaptureStatusNone;
-  static LF_TLS cudaStream_t side = nullptr;
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   if (capturing) {
     CK(cudaThreadExchangeStreamCaptureMode(&mode));
     if (!side) CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
   }
-  std::vector<half> h((size_t)K * N), t((size_t)K * N);
-  if (capturing) { CK(cudaMemcpyAsync(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost, side)); CK(cudaStreamSynchronize(side)); }
-  else CK(cudaMemcpy(h.data(), w, h.size() * 2, cudaMemcpyDeviceToHost));
-  for (int k = 0; k < K; ++k) for (int n = 0; n < N; ++n) t[(size_t)n * K + k] = h[(size_t)k * N + n];
-  half* d; CK(keptMalloc(&d, t.size() * 2));
-  if (capturing) {
-    CK(cudaMemcpyAsync(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice, side)); CK(cudaStreamSynchronize(side));
-    CK(cudaThreadExchangeStreamCaptureMode(&mode));   // (the thread's own mode back)
-  } else CK(cudaMemcpy(d, t.data(), t.size() * 2, cudaMemcpyHostToDevice));
-  made[w] = d;
+  const size_t need = ((size_t)K * N + 127) / 128 * 128;   // (256-byte steps: every copy 16-byte aligned for its tensor map)
+  if (slabs.empty() || slabUsed + need > slabSize) {
+    half* sl; slabSize = std::max(need, (size_t)1 << 20);
+    CK(keptMalloc(&sl, slabSize * 2)); slabs.push_back(sl); slabUsed = 0;
+  }
+  half* d = slabs.back() + slabUsed; slabUsed += need;
+  const unsigned blocksN = (unsigned)(((size_t)K * N + 255) / 256);
+  kMajorK<Perm32><<<blocksN, 256, 0, capturing ? side : STREAM>>>(w, d, K, N, drop);
+  CK(cudaGetLastError());
+  if (capturing) { CK(cudaStreamSynchronize(side)); CK(cudaThreadExchangeStreamCaptureMode(&mode)); }
+  else pdlMarkPack();
+  made[key] = d;
   return d;
 }
 // a K-major row of 128 f16 (256 B) into a 128B-swizzled [2 atoms][rows][128 B] region: 16-byte chunk c of row r
@@ -1168,7 +1213,7 @@ inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnS
   if (!ready() || !pair16) return false;
   const half* WoT = kMajor(Wout, C, C);
   const uint64_t NL = (uint64_t)L, NP = (uint64_t)Lp;
-  const CUtensorMap mprod = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { NP, NP, (uint64_t)C }, { NP * 2, NP * NP * 2 }, { 128, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
+  const CUtensorMap mprod = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { NL, NL, (uint64_t)C }, { NP * 2, NP * NP * 2 }, { 128, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);
   const CUtensorMap mt2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, { (uint64_t)C, NP, NP }, { (uint64_t)C * 2, NP * C * 2 }, { 64, TM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap mp = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, NL, NL }, { (uint64_t)C * 2, NL * C * 2 }, { 64, TM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   static LF_TLS int sms = 0;

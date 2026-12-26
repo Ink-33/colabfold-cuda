@@ -234,7 +234,7 @@ template <int R> __host__ __device__ constexpr int tcWarps() { return TC_PERROW 
 // N = 64R (A the bias tile, B the stacked identity) lay the bias in every row's S, and each row's Q K^T accumulates on
 // top. P GOES TO TENSOR MEMORY (tcgen05.st) and the PV product reads it there as A: no shared-memory P, so no proxy fence
 // (MEMBAR.ALL.CTA + FENCE.VIEW.ASYNC on every tile of every warp).
-template <int R>
+template <int R, bool EMU_EX2 = true>
 __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_constant__ CUtensorMap mapB, const __grid_constant__ CUtensorMap mapK,
     const __grid_constant__ CUtensorMap mapV, const half* __restrict__ qkvg, half* __restrict__ out, int n, int heads, int rows,
     float scale, const float* __restrict__ qBias, int G) {
@@ -503,8 +503,12 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
 #pragma unroll
         for (int c = 0; c < 32; ++c) {
           float2 d = sub2(make_float2(x[2 * c], x[2 * c + 1]), ref);
-          if (TC_EMU_PAIR(c)) { const float2 e = ex2emu2(d); pe[vtKeyPos(2 * c) / 2] = e4m3x2(e.x, e.y); }
-          else pe[vtKeyPos(2 * c) / 2] = e4m3x2(ex2f(d.x), ex2f(d.y));
+          if constexpr (EMU_EX2) {
+            if (TC_EMU_PAIR(c)) { const float2 e = ex2emu2(d); pe[vtKeyPos(2 * c) / 2] = e4m3x2(e.x, e.y); }
+            else pe[vtKeyPos(2 * c) / 2] = e4m3x2(ex2f(d.x), ex2f(d.y));
+          } else {
+            pe[vtKeyPos(2 * c) / 2] = e4m3x2(ex2f(d.x), ex2f(d.y));
+          }
         }
         uint32_t pw[16];
 #pragma unroll
@@ -911,6 +915,16 @@ inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_
   if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
   return m;
 }
+inline CUtensorMap map4(CUtensorMapDataType t, const void* p, std::array<uint64_t, 4> dims, std::array<uint64_t, 3> strides,
+                        std::array<uint32_t, 4> box, CUtensorMapSwizzle sw,
+                        CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_NONE) {
+  CUtensorMap m;
+  const cuuint32_t es[4] = { 1, 1, 1, 1 };
+  CUresult r = encoder()(&m, t, 4, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                         sw, l2, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled4 failed (%d)\n", (int)r); lfExit(1); }
+  return m;
+}
 constexpr int TC_GROUP = 8;     // the block order's row groups
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
 template <int R>
@@ -924,13 +938,19 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
                               { 32, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_32B);
   const CUtensorMap mv = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, Vt8, { (uint64_t)NK, (uint64_t)W, rows }, { (uint64_t)NK, (uint64_t)W * NK },
                               { 64, 32, 1 }, CU_TENSOR_MAP_SWIZZLE_64B);
-  static LF_TLS bool attr = false;
-  if (!attr) { CK(cudaFuncSetAttribute(flashTc<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES)); attr = true; }
   const unsigned nqt = (n + TQ - 1) / TQ, nrg = (unsigned)((rows + R - 1) / R), items = nqt * nrg * heads;
   static LF_TLS int sms = 0;
   if (!sms) { int dev; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev)); }
-  flashTc<R><<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP);
-  CK(cudaGetLastError());
+  auto launch = [&](auto emuTag) {
+    constexpr bool EMU = decltype(emuTag)::value;
+    auto kernel = flashTc<R, EMU>;
+    static LF_TLS bool attr = false;
+    if (!attr) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay<R>::BYTES)); attr = true; }
+    kernel<<<std::min<unsigned>(items, sms), 32 * tcWarps<R>(), Lay<R>::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias, TC_GROUP);
+    CK(cudaGetLastError());
+  };
+  if (lfmath::allowLegacyApprox()) launch(std::true_type{});
+  else                             launch(std::false_type{});
 }
 // rowsPerBlock: 3 (measured faster than 2 at every length from 256 to 4,096 tokens, test_flash_tc5: 294 against 247
 // TFLOP/s at 1,024, 364 against 311 on a real 4,096-token call) or 2 (test_flash_tc5's arm)

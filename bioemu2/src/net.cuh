@@ -5,6 +5,8 @@
 // LayerNorm and SwiGLU kernels are ef2's.
 #pragma once
 #include "../../ef2/src/ops.cuh"
+#include "../../af3/src/flash.cuh"     // (ldsm4, mma16816: s2qAtomSwigluK)
+#include "../../af3/src/glu80.cuh"     // (upPlainW: transitionHalf on an Ampere card)
 
 namespace be2 {
 
@@ -137,14 +139,55 @@ template <class TH> inline void toHalfRows(const float* X, TH* xh, size_t rows, 
               ? rows * (size_t)(in >> 2) : rows * in;
   toHalfRowsK<TH><<<blocks(nt), 256, 0, STREAM>>>(X, xh, rows, in, lx);
 }
+// Y [rows][out] (ld ldy) = alpha X W^T + beta Y, X [rows][in] and W [out][in] in f16 / bf16, f32 accumulation, through
+// cuBLASLt's own first pick for the shape: on the A100 cublasGemmEx's default is 1.11-1.23x slower on the sampler's
+// f16-output GEMMs (3,072 x 1,305 x 768 44.2 against 38.0 us; 3,584 x 1,829 x 768 60.0 against 48.6) and level elsewhere.
+// No timing, so the choice - and a seed's fold - is the same in every process. The plan is keyed on the operands'
+// alignment too: the heuristic is told it, so a row-offset pointer never gets a kernel that wants 16 bytes.
+inline void gemmTN(const void* Wh, const void* Xh, cudaDataType t, void* Y, cudaDataType ty, size_t rows, int in, int out,
+                   float alpha, float beta, int ldy, int lda = 0, int ldb = 0) {
+  if (!lda) lda = in;
+  if (!ldb) ldb = in;
+  if (!LT) CB(cublasLtCreate(&LT));
+  auto al = [](const void* q) { const uintptr_t a = (uintptr_t)q; return (uint32_t)(a & 15 ? (a & 7 ? (a & 3 ? (a & 1 ? 1 : 2) : 4) : 8) : 16); };
+  const uint32_t aA = al(Wh), aB = al(Xh), aC = al(Y);
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; };
+  static std::map<std::tuple<size_t, int, int, int, int, int, int, int, uint32_t, uint32_t, uint32_t>, Plan> plans;
+  auto key = std::make_tuple(rows, in, out, (int)t, (int)ty, ldy, lda, ldb, aA, aB, aC);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan p{};
+    CB(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatrixLayoutCreate(&p.a, t, in, out, lda));
+    CB(cublasLtMatrixLayoutCreate(&p.b, t, in, (uint64_t)rows, ldb));
+    CB(cublasLtMatrixLayoutCreate(&p.c, ty, out, (uint64_t)rows, ldy));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &aA, sizeof(aA)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &aB, sizeof(aB)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &aC, sizeof(aC)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &aC, sizeof(aC)));
+    cublasLtMatmulHeuristicResult_t res[1]; int got = 0;
+    CB(cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got));
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d\n", rows, in, out); lfExit(1); }
+    p.algo = res[0].algo;
+    it = plans.emplace(key, p).first;
+  }
+  Plan& p = it->second;
+  CB(cublasLtMatmul(LT, p.op, &alpha, Wh, p.a, Xh, p.b, &beta, Y, p.c, Y, p.c, &p.algo, nullptr, 0, STREAM));
+}
 template <class TH> inline void linearHalf(const float* X, const float* Wt, float* Y, size_t rows, int in, int out,
                                            float beta, int ldx, int ldy, float alpha) {
   const TH* wh = halfMirror<TH>(Wt, (size_t)in * out);
   TH* xh = scratch<TH>(std::is_same_v<TH, half> ? "be2.gemm.xh" : "be2.gemm.xb", rows * in);
   toHalfRows<TH>(X, xh, rows, in, ldx);
   const cudaDataType t = std::is_same_v<TH, half> ? CUDA_R_16F : CUDA_R_16BF;
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, wh, t, in, xh, t, in,
-                  &beta, Y, CUDA_R_32F, ldy ? ldy : out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  gemmTN(wh, xh, t, Y, CUDA_R_32F, rows, in, out, alpha, beta, ldy ? ldy : out);
 }
 inline void linear(const float* X, const float* Wt, float* Y, size_t rows, int in, int out, float beta = 0.f,
                    int ldx = 0, int ldy = 0, float alpha = 1.f, bool wide = false) {
@@ -164,8 +207,7 @@ inline void linearPre(const TH* Xh, const TH* Wh, TY* Y, size_t rows, int in, in
                       float beta = 0.f, int ldy = 0, float alpha = 1.f) {
   const cudaDataType t = std::is_same_v<TH, half> ? CUDA_R_16F : CUDA_R_16BF;
   const cudaDataType ty = std::is_same_v<TY, float> ? CUDA_R_32F : (std::is_same_v<TY, half> ? CUDA_R_16F : CUDA_R_16BF);
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, out, (int)rows, in, &alpha, Wh, t, in, Xh, t, in,
-                  &beta, Y, ty, ldy ? ldy : out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  gemmTN(Wh, Xh, t, Y, ty, rows, in, out, alpha, beta, ldy ? ldy : out);
 }
 template <class TH>
 inline void linearBatchPre(const TH* Xh, long long strideX, const TH* Wh, long long strideW,
@@ -1030,13 +1072,34 @@ inline void tokensToAtoms(const float* tok, float* out, size_t N, int C, int ldo
 // `out` (beta 1). A chunk of rows at a time: the widened rows are 2I a row.
 // GEMM_HALF: the input in f16 (from the caller's kernel, `xh`, or normed/converted here), fc1 | fc2 as ONE GEMM over
 // their stacked mirror, the SwiGLU into fc3's bf16 input
+// fc1 | fc2 (torch [I][C] f32 each) as glu80's PLAIN weight, [2I][C] f16 in its column order: column n is tile n / BN, warp
+// column (n % BN) / 64, then 32 of fc1's rows and the matching 32 of fc2's
+__global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restrict__ w2, int C, int I, half* __restrict__ wt) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)2 * I * C) return;
+  const int n = (int)(t / C), k = (int)(t % C);
+  const int tile = n / glu80::BN, wcol = (n % glu80::BN) / 64, r = n % 64;
+  const int h = tile * (glu80::BN / 2) + wcol * 32 + (r % 32);
+  wt[t] = __float2half_rn((r < 32 ? w1 : w2)[(size_t)h * C + k]);
+}
+inline const half* be2PlainWeight(const float* w1, const float* w2, int C, int I) {
+  static std::map<const float*, half*> m;
+  auto it = m.find(w1);
+  if (it != m.end()) return it->second;
+  half* h = wpool<half>((size_t)2 * I * C);
+  be2PlainPackK<<<blocks((size_t)2 * I * C), 256, 0, STREAM>>>(w1, w2, C, I, h);
+  return m[w1] = h;
+}
 inline void transitionHalf(const float* x, const half* xh, float* out, size_t rows, int C, const std::string& p, int layer,
                            bool residual, bool norm, int ldx) {
   auto w = [&](const std::string& n) { return layer < 0 ? P(p + n) : PL(p + n, layer); };
   const int I = layer < 0 ? dimP(p + "fc1/weight", 0) : dimP(p + "fc1/weight", 1);
   const int Co = layer < 0 ? dimP(p + "fc3/weight", 0) : dimP(p + "fc3/weight", 1);
   const bool useInterleaved8 = ((I & 7) == 0 && (C & 3) == 0);
-  const half* w12 = useInterleaved8 ? interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C)
+  // (from 16,384 rows, as AF3's pair track takes it: on the sampler's 1,305- and 10,560-row transitions it lost to cuBLAS
+  // and the SwiGLU, 2,752 -> 2,795 ms of 5 samples of 5CAJ; on the MSA transition's 1.07 M rows it won, 745 -> 707 ms of trunk)
+  const bool plain = rows >= 16384 && glu80::usePlain(C, I);
+  const half* w12 = plain ? nullptr : useInterleaved8 ? interleavedSwigluMirror(w("fc1/weight"), w("fc2/weight"), I, C)
                                     : stackedMirror<half>(w("fc1/weight"), w("fc2/weight"), (size_t)I * C);
   // (a chunk sized for the L2 - 16 MB of widened rows - measured 8% SLOWER at 494 tokens than this: the GEMMs lose more
   // to their smaller M than the SwiGLU gains from the cache)
@@ -1045,7 +1108,7 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
   int lx = ldx ? ldx : C;
   // (fc1 | fc2's output in bf16: the SwiGLU reads it once and it is the widest tensor of the layer - written f32 it was
   // 9 ms of an 82 ms step at 494 tokens)
-  half* h12 = scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
+  half* h12 = plain ? nullptr : scratch<half>("be2.tr.h12", std::min(rows, chunk) * 2 * I);
   __nv_bfloat16* g = scratch<__nv_bfloat16>("be2.tr.g", std::min(rows, chunk) * I);
   for (size_t r0 = 0; r0 < rows; r0 += chunk) {
     size_t r = std::min(chunk, rows - r0);
@@ -1054,10 +1117,17 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
       if (norm) lnTo<half>(x + r0 * lx, c, r, C, w("norm/weight"), w("norm/bias"), ldx);
       else toHalfRows<half>(x + r0 * lx, c, r, C, ldx);
     }
+    if (plain) {
+      // (on an Ampere card the widening and the SwiGLU in one kernel, glu80's PLAIN form: fc1 | fc2's [r, 2I] output is never
+      // stored, the gated rows written / 64 as swigluInterleaved8K writes them)
+      glu80::upPlainW<half, true>(xChunk, r, C, I, be2PlainWeight(w("fc1/weight"), w("fc2/weight"), C, I), reinterpret_cast<half*>(g));
+      const half* w3h = halfMirror<half>(w("fc3/weight"), (size_t)Co * I);
+      linearPre<half>(reinterpret_cast<const half*>(g), w3h, out + r0 * Co, r, I, Co, residual ? 1.f : 0.f, 0, 64.f);
+      continue;
+    }
     {
       const float one = 1.f, zero = 0.f;
-      CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, (int)r, C, &one, w12, CUDA_R_16F, C, xChunk, CUDA_R_16F, C,
-                      &zero, h12, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      gemmTN(w12, xChunk, CUDA_R_16F, h12, CUDA_R_16F, r, C, 2 * I, one, zero, 2 * I);
     }
     if (useInterleaved8 && (((uintptr_t)h12 | (uintptr_t)g) & 15) == 0) {
       size_t n8 = r * (size_t)(I >> 3);
@@ -1244,6 +1314,88 @@ swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restric
     g[idx] = out;
   }
 }
+// The factored s_to_q mixer's atom half and its SwiGLU in one kernel: the 128 atom columns' product (K 128, whole in shared
+// memory) for a 128-row x 128-column tile of fc1|fc2's interleaved output, the token rows' parts added in the epilogue as
+// swigluS2QInterleaved8K adds them, the a and b halves paired across the quad (a shuffle: lanes 0-1 of a quad hold an n8 tile's
+// a columns, 2-3 its b) and g written - the [RN, 2I] product is never stored. 2I a multiple of 128.
+constexpr int S2Q_LDS = 128 + 8;
+constexpr size_t S2Q_SMEM = (size_t)2 * 128 * S2Q_LDS * 2;
+__global__ void __launch_bounds__(256, 2)
+s2qAtomSwigluK(const half* __restrict__ xa, const half* __restrict__ w12, const half* __restrict__ h12Tok,
+               const float2* __restrict__ atomScale, const int* __restrict__ atomTok, const int* __restrict__ atomPad,
+               half* __restrict__ g, int RN, int N, int T, int RT, int I) {
+  extern __shared__ __align__(16) unsigned char s2qSmem[];
+  half* As = reinterpret_cast<half*>(s2qSmem);
+  half* Ws = As + 128 * S2Q_LDS;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = blockIdx.y * 128, n0 = blockIdx.x * 128;
+  for (int p = tid; p < 128 * 16; p += 256) {
+    const int row = p >> 4, c = (p & 15) * 8;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (r0 + row < RN) v = *reinterpret_cast<const uint4*>(xa + (size_t)(r0 + row) * 128 + c);
+    *reinterpret_cast<uint4*>(As + row * S2Q_LDS + c) = v;
+    *reinterpret_cast<uint4*>(Ws + row * S2Q_LDS + c) = *reinterpret_cast<const uint4*>(w12 + (size_t)(n0 + row) * 896 + 768 + c);
+  }
+  __syncthreads();
+  const int wm = warp & 3, wn = warp >> 2;          // 4 x 2 warps, a warp 32 rows x 64 columns
+  float acc[2][8][4] = {};
+#pragma unroll
+  for (int k0 = 0; k0 < 128; k0 += 16) {
+    uint32_t a[2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) ldsm4(a[mt], As + (wm * 32 + mt * 16 + (lane & 15)) * S2Q_LDS + k0 + (lane >> 4) * 8);
+#pragma unroll
+    for (int nb = 0; nb < 4; ++nb) {
+      uint32_t b[4];
+      ldsm4(b, Ws + (wn * 64 + nb * 16 + (lane & 7) + ((lane >> 4) << 3)) * S2Q_LDS + k0 + ((lane >> 3) & 1) * 8);
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) { mma16816(acc[mt][2 * nb], a[mt], b[0], b[1]); mma16816(acc[mt][2 * nb + 1], a[mt], b[2], b[3]); }
+    }
+  }
+  const int gq = lane >> 2, tig = lane & 3;
+  const size_t W2 = (size_t)2 * I;
+  constexpr float invS = 1.f / 64.f;
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    // the two rows this thread holds: g and g + 8 of the m16 tile
+    int row[2]; float k1[2], k2[2]; const half* U[2]; const half* V[2]; const half* B[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      row[h] = r0 + wm * 32 + mt * 16 + gq + 8 * h;
+      const int r = row[h] < RN ? row[h] : RN - 1, s = r / N, al = r - s * N;
+      const int pad = __ldg(atomPad + al), tok = pad ? __ldg(atomTok + al) : 0, cr = pad ? tok : T;
+      const float2 kk = __ldg(atomScale + r);
+      k1[h] = kk.x; k2[h] = kk.y;
+      U[h] = pad ? h12Tok + (size_t)(s * T + tok) * W2 : nullptr;
+      V[h] = h12Tok + (size_t)(RT + cr) * W2;
+      B[h] = h12Tok + (size_t)(RT + (T + 1) + cr) * W2;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int col = n0 + wn * 64 + j * 8 + 2 * tig;
+      float2 x[2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(V[h] + col));
+        const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(B[h] + col));
+        const float2 uf = U[h] ? __half22float2(*reinterpret_cast<const __half2*>(U[h] + col)) : make_float2(0.f, 0.f);
+        x[h] = make_float2(acc[mt][j][2 * h] + k1[h] * uf.x + k2[h] * vf.x + bf.x,
+                           acc[mt][j][2 * h + 1] + k1[h] * uf.y + k2[h] * vf.y + bf.y);
+      }
+      // lanes 0-1 keep row g (their a; the b from lane + 2), lanes 2-3 row g + 8 (their b; the a from lane - 2)
+      const bool lo = tig < 2;
+      const float2 send = lo ? x[1] : x[0];
+      const float2 recv = make_float2(__shfl_xor_sync(~0u, send.x, 2), __shfl_xor_sync(~0u, send.y, 2));
+      const float2 av = lo ? x[0] : recv, bv = lo ? recv : x[1];
+      const int rr = lo ? row[0] : row[1];
+      if (rr < RN) {
+        const int hid = (n0 + wn * 64 + j * 8) / 2 + 2 * (tig & 1);
+        *reinterpret_cast<__half2*>(g + (size_t)rr * I + hid) =
+            __floats2half2_rn(fastSiluF(av.x) * (bv.x * invS), fastSiluF(av.y) * (bv.y * invS));
+      }
+    }
+  }
+}
 inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const float* gateA, int ldgA,
                          const int* atomTok, const int* atomPad, float* dq, size_t RN, int N, int T, size_t RT,
                          const float* alpha, const float* beta, int ldc, const int* map,
@@ -1254,7 +1406,11 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   const int I = layer < 0 ? dimP(p + "fc1/weight", 0) : dimP(p + "fc1/weight", 1);
   const int Co = layer < 0 ? dimP(p + "fc3/weight", 0) : dimP(p + "fc3/weight", 1);
   size_t chunk = std::max<size_t>(1, ((size_t)128 << 20) / (4 * (size_t)I * 2));
-  if ((I & 7) != 0 || RN > chunk) {
+  // (the factored form holds its widened atom rows whole - RN x 2I f16 and the gated RN x I - which the 128 MB chunk above
+  // was capping: five samples of 5CAJ (10,560 atom rows) fell to the unfactored form, 896 columns a row where the factored
+  // projects 128. Where the card has room for them it is taken at any row count: A100, 5CAJ, 5 samples x 200 steps,
+  // the sampler 3,350 -> 2,910 ms)
+  if ((I & 7) != 0 || (RN > chunk && !roomFor(RN * (size_t)I * 2 * 3, { "be2.tr.h12", "be2.tr.g" }))) {
     half* sqh = scratch<half>("be2.dn.sqh", RN * C);
     adaLnS2QK<half><<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(a, q, tAtom, gateA, ldgA, atomTok, atomPad,
                                                                   sqh, RN, N, T, alpha, beta, ldc, map);
@@ -1278,13 +1434,21 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   prepS2QAtomK<<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(q, tAtom, gateA, ldgA, atomTok, atomPad,
                                                              tokStats, sqhAtom, atomScale, RN, N, T, alpha, beta, ldc, map);
   half* h12Tok = scratch<half>("be2.s2q.h12t", (size_t)Rtok * 2 * I);
-  half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
   half* g = scratch<half>("be2.tr.g", RN * I);
   const float one = 1.f, zero = 0.f;
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, Rtok, 768, &one, w12, CUDA_R_16F, C, uvb, CUDA_R_16F, 768,
-                  &zero, h12Tok, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-  CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, (int)RN, 128, &one, w12 + 768, CUDA_R_16F, C, sqhAtom, CUDA_R_16F, 128,
-                  &zero, h12Atom, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  gemmTN(w12, uvb, CUDA_R_16F, h12Tok, CUDA_R_16F, (size_t)Rtok, 768, 2 * I, one, zero, 2 * I, C, 768);
+  // (the atom half and the SwiGLU in one kernel where its 68 KB of shared memory fit - not a T4's 64 - and 2I tiles by 128)
+  // (sm_80 on: mma16816 is empty below it, and a V100 has the shared memory - its fitsSmem alone would run it)
+  if ((2 * I) % 128 == 0 && ccMajor() >= 8 && fitsSmem(S2Q_SMEM)) {
+    static bool attr = false;
+    if (!attr) { smemAttr(s2qAtomSwigluK, S2Q_SMEM); attr = true; }
+    s2qAtomSwigluK<<<dim3((unsigned)(2 * I / 128), (unsigned)((RN + 127) / 128)), 256, S2Q_SMEM, STREAM>>>(
+        sqhAtom, w12, h12Tok, atomScale, atomTok, atomPad, g, (int)RN, N, T, (int)RT, I);
+    linearPre<half>(g, w3, dq, RN, I, Co, 0.f, 0, 64.f);
+    return;
+  }
+  half* h12Atom = scratch<half>("be2.tr.h12", RN * 2 * I);
+  gemmTN(w12 + 768, sqhAtom, CUDA_R_16F, h12Atom, CUDA_R_16F, RN, 128, 2 * I, one, zero, 2 * I, C, 128);
   size_t nBase = (size_t)N * (size_t)(I >> 3);
   swigluS2QInterleaved8K<<<blocks(nBase), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(h12Atom),
                                                             reinterpret_cast<const uint4*>(h12Tok),

@@ -15,6 +15,7 @@ A baseline is this machine's: a fold does not reproduce to the digit on another 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -50,6 +51,7 @@ TOL_AFFINITY, TOL_BINDER = 0.05, 0.01
 # comes out neutral, so the case cannot pass on a binder featurised as written
 ATP_4MINUS = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)([O-])OP(=O)([O-])OP(=O)([O-])[O-])[C@@H](O)[C@H]1O"
 ATP_STANDARDISED = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)(O)OP(=O)(O)OP(=O)(O)O)[C@@H](O)[C@H]1O"
+NUCLEIC_CODES = {"A", "C", "G", "U", "DA", "DC", "DG", "DT", "I", "DI", "N"}
 
 
 def chain_sequence(pdb, chain):
@@ -71,7 +73,7 @@ def cases():
     crystal_5caj = os.path.join(FIX, "5caj-crystal.pdb")
     crystal_1brs = os.path.join(FIX, "1brs-crystal.pdb")
     out = []
-    for model in ["af3", "protenix2", "boltz2", "intellifold2", "rosettafold3", "openbind0", "opendde", "opendde_v2", "mol1"]:
+    for model in ["af3", "protenix2", "protenix1", "boltz2", "intellifold2", "rosettafold3", "openbind0", "openfold3", "opendde", "opendde_v2", "mol1", "helixfold3"]:
         out.append((f"{model}-6mrr", model, [f"--sequence={SEQ_6MRR}"], [],
                     [os.path.join(FIX, "6mrr-crystal.pdb")]))
     # the paths a plain protein never reaches: a ligand and an atomised modified residue, and a DNA
@@ -98,10 +100,47 @@ def cases():
     out.append(("af3-5caj-msa", "af3", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
     out.append(("af3-5caj-template", "af3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    # openfold3 (OpenFold3 preview-2) keeps an alignment's repeated rows where openbind0 deduplicates them (7907 rows
+    # of 5CAJ's search against 7841), and reads a real template through openbind0's template stage
+    out.append(("openfold3-5caj-msa", "openfold3", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    out.append(("openfold3-5caj-template", "openfold3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
     # boltz2 divides its template term by the templates present, not the padded slots (3daf8f8e): by four, its one
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43
     out.append(("boltz2-5caj-template", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    # five samples of 195 tokens and up: Ampere's denoiser has a kernel of its own there (gatedAddAdaLnSamples80K), which
+    # no single-sample case launches - it once read step 0's conditioning at every step and folded this at pLDDT ~50
+    out.append(("boltz2-5caj-5samples", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], ["--samples=5"],
+                [crystal_5caj, "A"]))
+    # a deep alignment whose rows are drawn afresh every pass, the staging one host buffer: a pass that did not wait for the
+    # last one's copy read a later pass's rows, and nothing here saw it (every other drawn case is AF3's own weights)
+    out.append(("openbind0-5caj-msa", "openbind0", [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    # 256 tokens and up: a Hopper card runs the 256-channel models' triangle on ESMFold2's kernels there, which no shorter
+    # case reaches - a parameter left unset in one gave NaNs and a new structure every run, and this gate passed
+    for m in ("protenix2", "chai1"):
+        out.append((f"{m}-5caj-msa", m, [f"--sequence={seq}", f"--a3m={a3m}"], [], [crystal_5caj, "A"]))
+    # Protenix-v1's template stack is the one place its network is not protenix2's at another width: a 128-wide triangle
+    # multiplication on a 64-channel pair, through the unfused form (pairtrack.cuh, H != C). 6MRR runs it only on Protenix's
+    # empty slots; a real template is what makes it carry geometry - 5CAJ is a natural protein that does
+    # not fold from its sequence alone, so a stack that computed the wrong thing cannot pass
+    out.append(("protenix1-5caj-template", "protenix1", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
+    # helixfold3 with its own crystal as the template: HelixFold3's 108 template channels (templates.h hf3Rows) and its
+    # template stack, whose mask is the chains' own (TEMPLATE_STACK_MULTICHAIN_MASK). A self-template given as --template
+    # is a coordinate target: AF2's template prefilter, which HelixFold3 runs on a SEARCHED hit, would drop it
+    out.append(("helixfold3-5caj-template", "helixfold3", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
+                [crystal_5caj, "A"]))
+    # helixfold3's ligand, DNA and RNA paths (its atom-token features, the nucleic RESTYPE and chain-type rows), each held
+    # to colabfold-jax's trunk seams (1e-5) and its spread over five seeds before it was added: a CCD ligand scored on
+    # bonds, AF3's DNA duplex, and the protein + RNA of AF3's own U1A example
+    out.append(("helixfold3-6mrr-gol", "helixfold3", [f"--sequence={SEQ_6MRR}", "--ligands=GOL"], [],
+                [os.path.join(FIX, "6mrr-crystal.pdb"), "A"], "GOL"))
+    out.append(("helixfold3-dna-duplex", "helixfold3", ["--sequence=GCGATCGATCGC:GCGATCGATCGC", "--kinds=dna,dna"], [], None,
+                "DA,DC,DG,DT"))
+    out.append(("helixfold3-u1a-rna", "helixfold3",
+                ["--sequence=AVPETRPNHTIYINNLNEKIKKDELKKSLYAIFSQFGQILDILVSRSLKMRGQAFVIFKEVSSATNALRSMQGFPFYDKPMRIQYAKTDSDIIAKMKGTFV"
+                 ":AAUCCAUUGCACUCCGGAUUU", "--kinds=protein,rna"], [], None, "A,C,G,U"))
     # Boltz-2's binding affinity (--affinity): the binder's SMILES standardised, the first fold's best sample cropped
     # to 256 tokens around it (223 of 292 here), the crop folded again with its own alignment rows, then the head
     # (--affinity is the featuriser's flag as well as the fold's: it standardises the binder and records the input's flags)
@@ -119,14 +158,19 @@ def cases():
         out.append(("af3-1brs-template", "af3",
                     [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
                     [crystal_1brs, "A,D"]))
+        # a complex through helixfold3: relposSameResidue across chains and the template stack's per-chain mask
+        out.append(("helixfold3-1brs-template", "helixfold3",
+                    [f"--sequence={a}:{d}", f"--template={crystal_1brs}:A@0+{crystal_1brs}:D@1"], [],
+                    [crystal_1brs, "A,D"]))
     return out
 
 
 def run(name, model, inputs, fold, ref, codes=None):
     os.makedirs(TMP, exist_ok=True)
     pdb = os.path.join(TMP, name + ".pdb")
-    if os.path.exists(pdb):
-        os.remove(pdb)
+    for stale in (pdb, pdb[:-4] + "_affinity.json"):
+        if os.path.exists(stale):
+            os.remove(stale)
     cmd = [os.path.join(REPO, "cf-af3"), f"--out={pdb}", f"--model={model}", *inputs, *fold]
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
@@ -140,6 +184,9 @@ def run(name, model, inputs, fold, ref, codes=None):
     if ref:
         s = subprocess.run([sys.executable, os.path.join(HERE, "score.py"), pdb, *ref], capture_output=True, text=True)
         r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
+        if s.returncode or not r:
+            detail = (s.stdout + s.stderr).strip().splitlines()
+            return {"error": "unscored: " + (detail[-1] if detail else f"exit {s.returncode}")}
     timing = re.search(r"total ([\d.]+) ms", text)
     got = {"rmsd": float(r.group(1)) if r else None, "plddt": float(m.group(1)), "ptm": m.group(2),
            "ms": float(timing.group(1)) if timing else None}
@@ -151,10 +198,22 @@ def run(name, model, inputs, fold, ref, codes=None):
             return {"error": "the binder was not standardised as Boltz-2 does it"}
         got["affinity"], got["binder"] = float(a.group(1)), float(a.group(2))
     if codes is not None:
-        b = subprocess.run([sys.executable, os.path.join(HERE, "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
+        b = subprocess.run([sys.executable, os.path.join(HERE, "bonds.py"), pdb, codes], capture_output=True, text=True)
+        if b.returncode:
+            detail = (b.stdout + b.stderr).strip().splitlines()
+            return {"error": "bonds failed: " + (detail[-1] if detail else f"exit {b.returncode}")}
+        want_cls = set()
+        for code in codes.split(","):
+            c = code.strip().upper()
+            if c:
+                want_cls.add("nucleic" if c in NUCLEIC_CODES else "ligand")
         for cls in ("ligand", "nucleic"):
-            v = re.search(cls + r" ([\d.]+)", b)
-            if v: got[cls] = float(v.group(1))
+            v = re.search(rf"\b{cls}\s+(\S+)", b.stdout)
+            if v and re.fullmatch(r"\d+(?:\.\d+)?", v.group(1)):
+                got[cls] = float(v.group(1))
+            elif cls in want_cls:
+                raw = v.group(1) if v else "missing"
+                return {"error": f"bonds failed: missing or invalid {cls} RMS ({raw})"}
     return got
 
 
@@ -165,35 +224,113 @@ def served_seeds():
     each fold handed to it with `--server=<dir>` - and the third fold, seed 1 again, must also be a fresh fold's.
     Returns a problem, or None."""
     binary, serve = os.path.join(REPO, "cf-af3"), os.path.join(TMP, "served-seeds")
+    for tag in ("a", "b", "c", "cold"):
+        stale = os.path.join(TMP, f"served-seed-{tag}.pdb")
+        if os.path.exists(stale):
+            os.remove(stale)
     log = open(os.path.join(TMP, "served-seeds.log"), "w")
     server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25"], stdout=log, stderr=subprocess.STDOUT)
     try:
+        ready = False
         for _ in range(600):
-            if server.poll() is not None or "serving" in open(log.name).read():
+            with open(log.name) as lf:
+                ready = "serving" in lf.read()
+            if server.poll() is not None or ready:
                 break
             time.sleep(0.1)
         if server.poll() is not None:
-            return "the resident server did not start: " + open(log.name).read().strip()[-200:]
+            with open(log.name) as lf:
+                return "the resident server did not start: " + lf.read().strip()[-200:]
+        if not ready:
+            with open(log.name) as lf:
+                return "the resident server timed out before serving: " + lf.read().strip()[-200:]
         out = {}
-        for tag, seed in (("a", 1), ("b", 2), ("c", 1)):
-            pdb = os.path.join(TMP, f"served-seed-{tag}.pdb")
-            subprocess.run([binary, f"--server={serve}", f"--sequence={SEQ_6MRR}", f"--seed={seed}", f"--out={pdb}"],
+        try:
+            for tag, seed in (("a", 1), ("b", 2), ("c", 1)):
+                pdb = os.path.join(TMP, f"served-seed-{tag}.pdb")
+                subprocess.run([binary, f"--server={serve}", f"--sequence={SEQ_6MRR}", f"--seed={seed}", f"--out={pdb}"],
+                               check=True, capture_output=True)
+                if not os.path.exists(pdb):
+                    return f"served-seeds fold did not write {pdb}"
+                with open(pdb) as f:
+                    out[tag] = [l for l in f if l.startswith("ATOM")]
+            cold = os.path.join(TMP, "served-seed-cold.pdb")
+            subprocess.run([binary, f"--sequence={SEQ_6MRR}", "--steps=25", "--seed=1", f"--out={cold}"],
                            check=True, capture_output=True)
-            out[tag] = [l for l in open(pdb) if l.startswith("ATOM")]
-        cold = os.path.join(TMP, "served-seed-cold.pdb")
-        subprocess.run([binary, f"--sequence={SEQ_6MRR}", "--steps=25", "--seed=1", f"--out={cold}"],
-                       check=True, capture_output=True)
+            if not os.path.exists(cold):
+                return f"served-seeds fold did not write {cold}"
+            with open(cold) as f:
+                cold_atoms = [l for l in f if l.startswith("ATOM")]
+        except subprocess.CalledProcessError as e:
+            detail = (e.stdout or b"") + (e.stderr or b"")
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            detail = detail.strip()[-200:]
+            return f"served-seeds fold failed (exit {e.returncode})" + (f": {detail}" if detail else "")
         if out["a"] == out["b"]:
             return "seeds 1 and 2 folded the same structure on the resident server"
         if out["a"] != out["c"]:
             return "seed 1 folded twice on the resident server came back different"
-        if out["a"] != [l for l in open(cold) if l.startswith("ATOM")]:
+        if out["a"] != cold_atoms:
             return "seed 1 on the resident server is not a fresh process's seed 1"
         return None
     finally:
         server.terminate()
         server.wait()
         log.close()
+
+
+def command_seeds():
+    """🔴 A COMMAND'S --seed WINS OVER A JOB'S modelSeeds IN --batch AND --serve, AS IN ONE FOLD: the server a batch starts
+    with the command's flags, and `--serve --seed=N`, folded a job naming modelSeeds at the job's seed, with only the
+    conformers at N (reported by Anthropic, 2026-12). Each must be the cold `--job --seed=1` fold, atom for atom; and a
+    batch line's own --seed wins over the command's. Returns a problem, or None."""
+    binary, job = os.path.join(REPO, "cf-af3"), os.path.join(FIX, "af3-jobs", "ubiquitin_monomer.json")   # (modelSeeds 42)
+    root = os.path.join(TMP, "command-seeds")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    atoms = lambda pdb: [l for l in open(pdb) if l.startswith("ATOM")]
+    def fold(*args):
+        p = subprocess.run([binary, *args], capture_output=True, text=True)
+        if p.returncode:
+            raise RuntimeError(f"{' '.join(args)}: exit {p.returncode}: {(p.stdout + p.stderr).strip()[-200:]}")
+    try:
+        for seed in (1, 7):
+            fold(f"--job={job}", "--steps=25", f"--seed={seed}", f"--out={root}/cold{seed}.pdb")
+        lines = os.path.join(root, "lines.txt")
+        open(lines, "w").write(f"{root}/batch1.pdb --job={job}\n{root}/batch7.pdb --job={job} --seed=7\n")
+        fold(f"--batch={lines}", "--steps=25", "--seed=1")
+        serve = os.path.join(root, "q")
+        log = open(os.path.join(root, "server.log"), "w")
+        server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25", "--seed=1"], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            ready = False
+            for _ in range(600):
+                with open(log.name) as lf:
+                    ready = "serving" in lf.read()
+                if server.poll() is not None or ready:
+                    break
+                time.sleep(0.1)
+            if server.poll() is not None:
+                with open(log.name) as lf:
+                    return "the resident server did not start: " + lf.read().strip()[-200:]
+            if not ready:
+                with open(log.name) as lf:
+                    return "the resident server timed out before serving: " + lf.read().strip()[-200:]
+            fold(f"--server={serve}", f"--job={job}", f"--out={root}/served1.pdb")
+        finally:
+            server.terminate()
+            server.wait()
+            log.close()
+    except RuntimeError as e:
+        return str(e)
+    if atoms(f"{root}/batch1.pdb") != atoms(f"{root}/cold1.pdb"):
+        return "--batch --seed=1 over a job with modelSeeds is not the cold --job --seed=1 fold"
+    if atoms(f"{root}/batch7.pdb") != atoms(f"{root}/cold7.pdb"):
+        return "a --batch line's own --seed=7 did not win over the command's --seed=1"
+    if atoms(f"{root}/served1.pdb") != atoms(f"{root}/cold1.pdb"):
+        return "a job with modelSeeds on a --serve --seed=1 server is not the cold --job --seed=1 fold"
+    return None
 
 
 def served_arm():
@@ -254,7 +391,10 @@ def main():
         for name in only:
             if name not in valid:
                 sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
-    base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
+    base = {}
+    if os.path.exists(BASELINE):
+        with open(BASELINE, encoding="utf-8") as f:
+            base = json.load(f)
     failed = 0
     for case in folds:
         name, model, inputs, fold, ref = case[:5]
@@ -267,14 +407,16 @@ def main():
         if "error" in got:
             verdict, failed = "FAILED: " + got["error"], failed + 1
         elif want and not write:
-            ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT
-            # Compare the absolute pTM change at the four decimals printed by the binary.
+            # Round absolute changes to the precision printed by the fold and scorers.
+            ok = round(abs(got["plddt"] - want["plddt"]), 2) <= TOL_PLDDT
             ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
-            if want.get("rmsd") is not None: ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= TOL_RMSD
+            if want.get("rmsd") is not None:
+                ok = (ok and got["rmsd"] is not None and
+                      round(abs(got["rmsd"] - want["rmsd"]), 3) <= TOL_RMSD)
             for cls in ("ligand", "nucleic"):     # bond rms may move 0.01 A
-                if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
+                if cls in want: ok = ok and cls in got and round(abs(got[cls] - want[cls]), 3) <= 0.01
             for key, tol in (("affinity", TOL_AFFINITY), ("binder", TOL_BINDER)):
-                if key in want: ok = ok and key in got and abs(got[key] - want[key]) <= tol
+                if key in want: ok = ok and key in got and round(abs(got[key] - want[key]), 4) <= tol
             verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
             failed += not ok
         if write and "error" not in got:
@@ -282,8 +424,9 @@ def main():
         extra = "".join(f"{cls} {got[cls]:.3f}  " for cls in ("ligand", "nucleic") if cls in got)
         if "affinity" in got: extra += f"log10 IC50 {got['affinity']:.4f}  p {got['binder']:.4f}  "
         rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
+        ms = f"{got['ms']:7.1f} ms  " if got.get("ms") is not None else "   -    ms  "
         line = (f"{name:22s} " + (f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}"
-                                   f"{got['ms']:7.1f} ms  " if "error" not in got else "") + verdict)
+                                   f"{ms}" if "error" not in got else "") + verdict)
         print(line, flush=True)
     if not only or "defaults" in only:
         problem = run_defaults_rows()
@@ -294,13 +437,27 @@ def main():
         problem = served_seeds()
         print(f"{'served seeds':22s} " + ("ok" if problem is None else "FAILED: " + problem), flush=True)
         failed += problem is not None
+        problem = command_seeds()
+        print(f"{'command seeds':22s} " + ("ok" if problem is None else "FAILED: " + problem), flush=True)
+        failed += problem is not None
     if not only or "served" in only:
         failed += served_arm()
     if not only or "batch" in only:
         failed += batch_arm()
     if write:
-        json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
-        print(f"wrote {BASELINE}")
+        if failed:
+            print(f"not writing {BASELINE} ({failed} case(s) failed)")
+        else:
+            tmp = BASELINE + ".part"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+                os.replace(tmp, BASELINE)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
+            print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")
         sys.exit(1)

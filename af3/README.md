@@ -1,7 +1,7 @@
 # AlphaFold 3 in CUDA
 
 `cf-af3` runs AlphaFold 3 natively on an NVIDIA GPU, and also the models built on it: Boltz-2, Chai-1, Protenix-2,
-IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1 and Helico. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
+Protenix-v1, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, OpenFold3, Mol-1, HelixFold3, Helico and Nucleo. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
 or sequences with alignments. That covers proteins, DNA, RNA, ligands (by CCD code or SMILES), ions, glycans,
 modified residues and bases, covalent bonds, templates, crosslinks, and several seeds and samples. It writes what
 AlphaFold 3 writes: the structure and its confidence scores.
@@ -34,13 +34,17 @@ search). See the [top README](../README.md#what-you-need).
 | `boltz2` | Boltz-2 | 487 MB | reads pocket and contact constraints; a contact may name a ligand atom |
 | `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; chai-lab's ipTM, which reads lower than AlphaFold 3's, most of all with an ion or only short chains; no `--gpus` |
 | `protenix2` | Protenix-2 | 292 MB | |
+| `protenix1` | Protenix-v1 (Protenix v1.0.0's checkpoint) | 261 MB | Protenix-2's network and featurisation at AlphaFold 3's widths (128-channel pair), but for a template stack twice as wide as its 64-channel pair; no `--gpus` |
 | `intellifold2` | IntelliFold-2 | 800 MB | wider pair: fewer tokens fit on a card |
 | `rosettafold3` | RoseTTAFold3 | 352 MB | diffusion sampler only |
 | `opendde` | OpenDDE | 541 MB | wider pair: fewer tokens fit on a card; no `--gpus` |
 | `opendde_v2` | OpenDDE-v2 (OpenDDE 2.0.0; Aureka's OpenDDE-v2 Community License: a service for others needs notice to Aureka) | 749 MB | OpenDDE's network at 512 channels, 2.0.0's featurisation (every empty template slot GAP; an unknown residue a masked position); widest pair: fewest tokens fit; no `--gpus` |
 | `openbind0` | OpenBind-0 | 351 MB | |
+| `openfold3` | OpenFold3 preview-2 (OpenFold3 0.4.5) | 352 MB | OpenBind-0's network with its own weights; the token transformer's pair LayerNorm per block, the column attention's pair bias transposed, and an alignment's repeated rows kept |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
+| `helixfold3` | HelixFold3 (Baidu PaddleHelix, 2025-07-14 weights; **non-commercial** (NC-SA): its code and weights are licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike terms that also forbid incorporating it into unauthorised automated systems (screening or design workflows)) | 357 MB | its own template embedder (108 channels), RoPE in the diffusion transformer and its atom attention, an atom-level confidence head that re-encodes the sampled atoms, 4,096 MSA rows, 10 passes with `--defaults`; writes an OXT only at a chain's last residue and an OP3 only at its first, and ranks by 0.8 ipTM + 0.2 pTM - has_clash. Proteins, DNA, RNA, CCD ligands, alignments and templates; a modified residue, an `X`, a SMILES ligand, a free standard residue as a ligand and chains out of its order (protein, RNA, DNA) are refused by name |
 | `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
+| `nucleo1` | Nucleo (`nucleo_post_casp` v1.0.3, Apache-2.0) | not published: `--weights=<dir>` of a blob converted from its checkpoint (1.0 GB in float32) | Protenix v1 retrained for RNA, without its template and contact-map conditioning: reads an RNA chain's alignment (`unpairedMsa`) as well as a protein's, takes no template (refused), counts every chain as its own entity, and adds `ptm_rna` - the pTM over the RNA tokens at US-align's RNA d0 - to the summary |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
@@ -94,6 +98,23 @@ For the common cases, instead of a job file:
 | `--ligands=GOL,ATP` | ligands by CCD code, one copy each |
 | `--smiles='CCO\|c1ccccc1'` | ligands by SMILES, `\|`-separated; the conformer is built natively |
 | `--modify=SEP@3[@<chain>]` | modified residues or bases, `CODE@position` (1-based), comma-separated; the chain is a number from 0 |
+| `--cyclic-chains=0,1` | Chai-1 experimental cyclic sequence offsets for the listed protein chains (0-based, polymers first) |
+
+For Chai-1 macrocycles, `--cyclic-chains` ports the experimental `cyclic_chains` relative-offset hack from
+`chai-lab`: the first and last residues become neighbors in the sequence-separation features read by both the
+trunk and diffusion. For a peptide by itself:
+
+```sh
+./cf-af3 --model=chai1 --sequence=GAAL --cyclic-chains=0 --out=cyclic.pdb
+```
+
+For a target followed by a cyclic peptide, use `--sequence=<target>:<peptide> --cyclic-chains=1`.
+An AF3 job JSON can instead carry the native extension `"cyclicChains": ["PEP"]`, selecting its protein chain IDs
+(see [the example job](../fixtures/chai1-cyclic.json)). Copies with separate IDs can be selected independently.
+The period is the chain's residue count, including modified residues, and wraps only pairs within that chain.
+This matches `chai-lab`'s active implementation, including its ties-to-even rounding for even-length rings.
+It is an experimental prediction bias and does not guarantee peptide closure. Any desired terminal C–N bond or
+distance restraint must be supplied explicitly through `bondedAtomPairs` or `constraints`.
 
 ### Alignments
 
@@ -162,16 +183,19 @@ than fetched. Folds are byte-identical either way.
 | `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
 | `--msa-draw=slot\|pass` | `slot` | the alignment rows a trunk pass reads. `slot`: AlphaFold 3's fresh draw of 1,024 rows each pass (Chai-1: its first rows), then every chain whose part of a drawn row is all gaps takes that part from one of its own unused rows that has residues - paired rows stay whole. `pass`: AlphaFold 3's own draw, which leaves a chain with few homologs beside deep ones out of most passes (CASP17's 9oef/9oeg antigen: 13 rows beside 10-14k, antigen DockQ ~0.03 under every model's own draw, 0.5-0.7 slot-drawn). Protenix keeps its own draw either way |
-| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, OpenDDE, OpenDDE-v2 and Helico 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
+| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5 with its second-order sampler (`--chai-second-order`, chai-lab's `DiffusionConfig.second_order`), Protenix-2, Protenix-v1, OpenDDE, OpenDDE-v2, HelixFold3, Helico and Nucleo 10 passes (`--recycles=9`) / 5, Mol-1 20 passes (`--recycles=19`) / 5, IntelliFold-2 10 recycles (11 passes) / 5, OpenBind-0 and OpenFold3 3 recycles (4 passes) / 5, all 200 steps, and RoseTTAFold3 10 passes / 5 at 50 steps. Every model has a row |
+| `--native-sampler` | | match the model's upstream diffusion sampler and per-pass MSA draw where unset: `--update=euler --schedule=karras --msa-draw=pass` (plus `--chai-second-order` for Chai-1). Combine with `--defaults` or `--af3-defaults` for full upstream reproducibility |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-plm-embeddings` | | save [per-residue ESM2 states for Chai-1](../plm/README.md#during-folding) for a single local job |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
 | `--affinity=<chain>` | | `boltz2`: that ligand chain's binding affinity, as genuine Boltz-2 2.2.1 predicts it. After the fold, a second pass folds the best sample cropped to the 256 tokens nearest the ligand (Boltz's `AffinityCropper`, featurised again in `cpp/featurise/boltz_affinity.h`: method "other", no templates, the whole alignment) at Boltz's affinity settings - 5 recycles, 200 steps, 3 samples - and Boltz-2's two affinity modules read its trunk and its best-ipTM sample. Takes a job or a sequence, one GPU, and a blob that carries the head (af3-any-model `e576f94a` on). On a resident server it is each job's flag (`cf-af3 --server=<dir> --affinity=<chain> ...`), not the server's; a featurised directory takes it when `af3-featurise` was given the same `--affinity=<chain>`, which records the input's flags in `affinity.args` for the second featurisation. In a `--batch`, give it on a line, or on the command for every line that names none (one target, many ligands). An mmCIF job takes it as a JSON job does. Not on several GPUs |
+| `--fast-affinity` | off | With `--affinity=<chain>`, use the [fast path](../bench/affinity/README.md) for the pocket fold. This may include FP8 matrix products. A batch takes it for the whole command or on a line. |
 | `--pair-precision=fp32` | | keep the trunk pair and recycled pair in FP32 with `--embeddings-only`. This doubles storage for these buffers relative to BF16. Fast mode and FP8 settings still apply. Pair-dependent kernels can change. |
-| `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without server, frames or distogram output) |
+| `--embeddings-only` | | write the same trunk arrays as `--save-embeddings` and skip diffusion and confidence scoring (one GPU, seed and sample, without frames or distogram output; a served job may carry it) |
+| `--load-pair-embedding=<npy>`, `--load-single-embedding=<npy>` | | fold from given trunk embeddings, as `--save-embeddings` writes them, in place of running the trunk: float32, tokens x tokens x pair width and tokens x single width, both together. One input and one GPU, not with `--embeddings-only` or `--affinity`; a served job may carry them. The pair is kept in FP32 |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
-| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
+| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1`, `opendde`, `opendde_v2`, `protenix1` or `helixfold3` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 | `--accept-model-terms=alphafold3` | | accept DeepMind's terms without the prompt |
@@ -210,7 +234,7 @@ For `--out=fold.pdb`:
 |---|---|
 | `fold.pdb` (or `.cif`) | the structure (the best sample when there are several); B-factors are pLDDT, the per-atom confidence |
 | `fold_confidences.json` | `atom_chain_ids` and `atom_plddts` in the structure's atom order, the PAE matrix (`pae`, the predicted aligned error), `contact_probs`, `token_chain_ids`, `token_res_ids` - AlphaFold 3's layout |
-| `fold_summary_confidences.json` | `ptm`, `iptm`, `chain_ptm`, `chain_iptm`, `chain_pair_iptm`, `chain_pair_pae_min`, `chain_pair_max_contact`, `chain_plddt`, `mean_plddt`, `has_clash`, `fraction_disordered`, `ranking_score` |
+| `fold_summary_confidences.json` | `ptm`, `iptm`, `chain_ptm`, `chain_iptm`, `chain_pair_iptm`, `chain_pair_pae_min`, `chain_pair_max_contact`, `chain_plddt`, `mean_plddt`, `has_clash`, `fraction_disordered`, `ranking_score`; Nucleo's `ptm_rna` too (not from a `--gpus` fold) |
 | `fold_sample<k>.pdb` + its two JSONs | each sample (`fold_seed<s>_sample<k>.pdb` with several seeds) |
 | `fold_ranking_scores.csv` | seed, sample, ranking score |
 | `fold.a3m` | the searched alignment (`--search`) |
@@ -225,7 +249,7 @@ The mmCIF is written as AlphaFold 3 writes it (entities, polymer sequences and c
 
 Samples are ranked by AlphaFold 3's ranking score, `0.8 ipTM + 0.2 pTM + 0.5 fraction_disordered - 100 has_clash`
 (pTM alone for one chain); `has_clash` and `fraction_disordered` are exact against AlphaFold 3's own functions.
-Protenix-2, Mol-1, OpenDDE and OpenDDE-v2 use Protenix's score and clash test instead: `0.8 ipTM + 0.2 pTM - 100 has_clash`,
+Protenix-2, Mol-1, Nucleo, OpenDDE and OpenDDE-v2 use Protenix's score and clash test instead: `0.8 ipTM + 0.2 pTM - 100 has_clash`,
 with ipTM 0 for one chain.
 Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it can be reproduced alone. Give that
 seed with `--seed` if the first run used it, and with `--seeds` otherwise: only `--seed` also draws the reference conformers.
@@ -255,13 +279,16 @@ structures. The table gives the relative error of the trunk's pair output agains
 | AlphaFold 3 | 3.0e-5 | 0.612 Å |
 | Boltz-2 | 4.5e-7 | 0.579 Å |
 | Protenix-2 | 1.0e-6 | 1.504 Å |
+| Protenix-v1 | 8.5e-7 | 0.772 Å |
 | IntelliFold-2 | 4.5e-2 (measured on a quantised copy: the quantisation) | 1.575 Å |
 | RoseTTAFold3 | 4.85e-2 (measured on a quantised copy) | 1.014 Å |
 | OpenBind-0 | 5.4e-7 | 1.718 Å |
+| OpenFold3 | 6.5e-7 | 1.612 Å |
 | OpenDDE | 9.6e-7 | 0.821 Å |
 | OpenDDE-v2 | 1.05e-6 | 1.869 Å |
 | Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
 | Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
+| HelixFold3 (against colabfold-jax) | 1.4e-3 | 1.440 Å |
 | Helico (against its own PyTorch modules) | 9.6e-7 | 1.109 Å |
 
 With their crystals as templates, 5CAJ folds to 0.49 Å and barnase-barstar to 0.55 Å (AlphaFold 3, single

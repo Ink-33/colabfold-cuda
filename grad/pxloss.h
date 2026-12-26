@@ -146,11 +146,24 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
       continue;
     }
     const int b = L.start[t]; F.centre[t] = b;
+    if (b < 0) continue;
     const auto& g = space[uid[b]];
-    if (g.size() < 3) { F.f[t] = {-1, b, -1}; continue; }
+    F.f[t] = {-1, b, -1};
+    // Keep NaNs out of the distance ordering. A finite masked neighbour still vetoes the frame below.
+    auto finitePos = [&](size_t i) {
+      const float* p = refPos + i * 3;
+      return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+    };
+    if (g.size() < 3 || !finitePos(b)) continue;
     // (the KD-tree's three nearest to b's reference position: b itself first)
     std::vector<std::pair<double, int>> d;
-    for (int i : g) { double s2 = 0; for (int q = 0; q < 3; ++q) { const double e = (double)refPos[i * 3 + q] - refPos[b * 3 + q]; s2 += e * e; } d.push_back({s2, i}); }
+    for (int i : g) {
+      if (!finitePos(i)) continue;
+      double s2 = 0;
+      for (int q = 0; q < 3; ++q) { const double e = (double)refPos[i * 3 + q] - refPos[b * 3 + q]; s2 += e * e; }
+      d.push_back({s2, i});
+    }
+    if (d.size() < 3) continue;
     std::partial_sort(d.begin(), d.begin() + 3, d.end());
     const std::array<int, 3> fr = {d[1].second, b, d[2].second};
     F.f[t] = fr;

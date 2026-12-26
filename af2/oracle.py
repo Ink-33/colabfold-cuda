@@ -20,41 +20,84 @@ Written in af3's model.idx/model.bin format, so the CUDA side loads it beside th
 import argparse
 import copy
 import os
+from pathlib import Path
+import shutil
 import sys
+import tempfile
 
 import numpy as np
 
 
 def read_native(path):
     entries = {}
-    raw = np.fromfile(os.path.join(path, "model.bin"), dtype=np.uint8)
-    for line in open(os.path.join(path, "model.idx")):
-        parts = line.split()
-        if not parts:
-            continue
-        if parts[0] == "m":
-            try:
-                entries[parts[1]] = float(parts[2])
-            except ValueError:          # a name, not a number (meta/model)
-                entries[parts[1]] = parts[2]
-            continue
-        kind, name, offset, length = parts[0], parts[1], int(parts[2]), int(parts[3])
-        dtype = np.int32 if kind == "i" else np.float32
-        entries[name] = raw[offset * 4:(offset + length) * 4].view(dtype)
+    raw = np.fromfile(os.path.join(path, "model.bin"), dtype=np.uint32)
+    with open(os.path.join(path, "model.idx")) as index:
+        for line in index:
+            parts = line.split()
+            if not parts:
+                continue
+            kind, name = parts[:2]
+            if name in entries:
+                raise ValueError(f"duplicate model.idx entry: {name}")
+            if kind == "m":
+                try:
+                    entries[name] = float(parts[2])
+                except ValueError:          # a name, not a number (meta/model)
+                    entries[name] = parts[2]
+                continue
+            if kind not in ("i", "t"):
+                raise ValueError(f"{name}: unknown tensor kind {kind}")
+            offset, length = int(parts[2]), int(parts[3])
+            if offset < 0 or length < 0 or offset + length > raw.size:
+                raise ValueError(f"{name}: slice [{offset}, {offset + length}) exceeds model.bin length {raw.size}")
+            dtype = np.int32 if kind == "i" else np.float32
+            entries[name] = raw[offset:offset + length].view(dtype)
     return entries
 
 
 def write_native(path, arrays):
-    os.makedirs(path, exist_ok=True)
-    lines, offset = [], 0
-    with open(os.path.join(path, "model.bin"), "wb") as handle:
-        for name, value in arrays.items():
-            flat = np.ascontiguousarray(np.asarray(value, np.float32)).ravel()
-            lines.append(f"t {name} {offset} {flat.size}")
-            handle.write(flat.tobytes())
-            offset += flat.size
-    with open(os.path.join(path, "model.idx"), "w") as handle:
-        handle.write("\n".join(lines) + "\n")
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path) as tmp:
+        stage = Path(tmp)
+        lines, offset = [], 0
+        with (stage / "model.bin").open("wb") as handle:
+            for name, value in arrays.items():
+                flat = np.ascontiguousarray(np.asarray(value, np.float32)).ravel()
+                lines.append(f"t {name} {offset} {flat.size}")
+                handle.write(flat.tobytes())
+                offset += flat.size
+        (stage / "model.idx").write_text("\n".join(lines) + "\n")
+
+        undo = []
+
+        def move(src, dest):
+            # An interrupt can arrive after a successful rename but before replace returns.
+            undo.append((src, dest))
+            src.replace(dest)
+
+        index, data = path / "model.idx", path / "model.bin"
+        # Only new files belong in the automatically cleaned staging directory.
+        previous = Path(tempfile.mkdtemp(prefix=".oracle-backup-", dir=path))
+        try:
+            # gate.py discovers dumps by model.idx. Withdraw it first and publish it last.
+            for dest in (index, data):
+                if dest.is_file():
+                    move(dest, previous / dest.name)
+            move(stage / "model.bin", data)
+            move(stage / "model.idx", index)
+        except BaseException:
+            try:
+                # Only completed moves lost their source. Stop before restoring the
+                # index if the corresponding binary cannot be put back.
+                for src, dest in reversed(undo):
+                    if not src.exists():
+                        dest.replace(src)
+            except OSError as error:
+                raise OSError(f"oracle rollback failed. Remaining backups are in {previous}") from error
+            previous.rmdir()
+            raise
+        shutil.rmtree(previous)
 
 
 def exclude_missing_torsions(all_atom):

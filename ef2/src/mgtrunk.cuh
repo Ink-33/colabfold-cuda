@@ -188,7 +188,7 @@ inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int
       mg::allGather(gS, (size_t)lo * S * Cm * 4, (size_t)rowsN * S * Cm * 4);
       mg::fence();                                   // (every rank's tokens of G written)
       msaFromGatherK<<<blocks(R * Cm), 256, 0, STREAM>>>(G, m, S, T, Cm);
-      rowsTransition(m, R, Cm, Bn + "msaTransition/");
+      msaTransition(m, R, Cm, Bn + "msaTransition/");
     }
     mg::fence();                                     // (every rank's rows of the pair written: the triangle reads them all)
     shardedBlocksEf2(eS, held, T, C, "msaEncoder/blocks", b, b + 1);
@@ -437,24 +437,6 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK c
   return out;
 }
 
-// tmRowsK's, rows [i0, i0 + gridDim.x) of a chunk tm holding those rows alone
-__global__ void tmRowsAtK(const float* tm, const int* asym, double* rows, int T, int i0) {
-  const int il = blockIdx.x, i = i0 + il;
-  __shared__ double s[2][256], c[256];
-  double sum = 0, isum = 0, icnt = 0;
-  for (int j = threadIdx.x; j < T; j += blockDim.x) {
-    double v = tm[(size_t)il * T + j]; sum += v;
-    if (asym[i] != asym[j]) { isum += v; icnt += 1; }
-  }
-  s[0][threadIdx.x] = sum; s[1][threadIdx.x] = isum; c[threadIdx.x] = icnt;
-  __syncthreads();
-  for (int o = blockDim.x / 2; o; o >>= 1) {
-    if (threadIdx.x < o) { s[0][threadIdx.x] += s[0][threadIdx.x + o]; s[1][threadIdx.x] += s[1][threadIdx.x + o]; c[threadIdx.x] += c[threadIdx.x + o]; }
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) { rows[2 * i] = s[0][0] / (T + 1e-8); rows[2 * i + 1] = s[1][0] / (c[0] + 1e-8); }
-}
-
 // The confidence head across the ranks (confidence.cuh's, its EF2_Z16 form sharded): each rank builds the head's pair
 // on its rows of the trunk's - in place, a chunk of token rows at a time, the result kept as the residual (bf16, where the
 // trunk's share waited through the sampler) - the head's blocks run as the trunk's do (the sharded triangle, the transition on own rows), and the
@@ -573,9 +555,13 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
         layerNorm(zc, xn, n, C, F("confidence/paeNorm/scale"), F("confidence/paeNorm/offset"));
         gemm(xn, F("confidence/pae"), paeL, n, C, pb);
       } else gemm(zc, F("confidence/pae"), paeL, n, C, pb);
-      paeK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, n, pb, width, d0);
+      if (LF_EF2_FUSE_PAE_TM) {
+        paeInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, tmI, n, (size_t)i0 * T, T, pb, width, d0, dChainOf, nc, itm.tables);
+      } else {
+        paeK<<<blocks(n), 256, 0, STREAM>>>(paeL, paeD, tmD, n, pb, width, d0);
+        tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, tmI, n, (size_t)i0 * T, T, pb, dChainOf, nc, itm.tables);
+      }
       tmRowsAtK<<<(unsigned)b, 256, 0, STREAM>>>(tmD, Idev("asym_id"), rowsD, T, i0);
-      tmInterfaceK<<<blocks(n), 256, 0, STREAM>>>(paeL, tmI, n, (size_t)i0 * T, T, pb, dChainOf, nc, itm.tables);
       if (globalS) tmChainRowsK<<<b, 256, nc * sizeof(double), STREAM>>>(tmD, dChainOf, (double*)globalS->local, T, nc, i0);
       tmChainRowsK<<<(unsigned)b, 256, nc * sizeof(double), STREAM>>>(tmI, dChainOf, chainRows, T, nc, i0);
       CK(cudaMemcpy2DAsync(paeAll + (size_t)i0 * Tp, (size_t)Tp * 4, paeD, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));

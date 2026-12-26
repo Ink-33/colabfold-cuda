@@ -22,6 +22,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 
 import biotite.structure.io.pdbx as pdbx
 
@@ -46,7 +47,9 @@ def postprocess(src, dst):
         elif kind[entity][1] != group:
             kind[entity] = ("polymer", group)
     block["entity"] = pdbx.CIFCategory({"id": list(kind), "type": [kind[k][0] for k in kind]})
-    cif.write(dst)
+    part = dst + ".part"
+    cif.write(part)
+    os.replace(part, dst)
 
 
 ap = argparse.ArgumentParser()
@@ -55,7 +58,7 @@ ap.add_argument("--foldbench", required=True)
 ap.add_argument("--truth", required=True)
 ap.add_argument("--ost", required=True, help="the bin/ of FoldBench's conda environment (ost, its python)")
 args = ap.parse_args()
-run, fb = os.path.abspath(args.run), os.path.abspath(args.foldbench)
+run, fb, ost = os.path.abspath(args.run), os.path.abspath(args.foldbench), os.path.abspath(args.ost)
 ev = os.path.join(run, "eval")
 post = os.path.join(ev, "post")
 os.makedirs(post, exist_ok=True)
@@ -76,15 +79,25 @@ refs = []
 for pdb_id in targets:
     d = os.path.join(run, "pred", pdb_id)
     ranks = os.path.join(d, f"{pdb_id}_ranking_scores.csv")
-    if not os.path.exists(ranks):
+    top = os.path.join(d, f"{pdb_id}.cif")
+    if os.path.exists(ranks):
+        rows = list(csv.DictReader(open(ranks)))
+    elif os.path.exists(top):
+        # (one seed and one sample - Boltz-2's own default: cf-af3 writes the fold alone, with no ranking table)
+        seeds = json.load(open(os.path.join(run, "run.json")))["seeds"]
+        summ = os.path.join(d, f"{pdb_id}_summary_confidences.json")
+        score = json.load(open(summ)).get("ranking_score", 1.0) if os.path.exists(summ) else 1.0
+        rows = [{"seed": seeds if seeds.isdigit() else "0", "sample": "0", "ranking_score": score, "file": top}]
+    else:
         continue                                   # (not folded: counted as unscored)
-    rows = list(csv.DictReader(open(ranks)))
     several = len({r["seed"] for r in rows}) > 1
     for r in rows:
-        name = f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif" if several else f"{pdb_id}_sample{r['sample']}.cif"
+        name = r.get("file") or (f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif" if several else f"{pdb_id}_sample{r['sample']}.cif")
+        src = os.path.join(d, name)
         dst = os.path.join(post, f"{pdb_id}_seed{r['seed']}_sample{r['sample']}.cif")
-        if not os.path.exists(dst):
-            postprocess(os.path.join(d, name), dst)
+        # (a target folded again since: its new structure)
+        if not os.path.isfile(dst) or os.path.getsize(dst) == 0 or os.path.getmtime(src) > os.path.getmtime(dst):
+            postprocess(src, dst)
         refs.append({"pdb_id": pdb_id, "seed": r["seed"], "sample": r["sample"], "ranking_score": r["ranking_score"],
                      "prediction_path": dst})
 with open(os.path.join(ev, NAME, "prediction_reference.csv"), "w", newline="") as f:
@@ -96,6 +109,9 @@ with open(os.path.join(ev, NAME, "prediction_reference.csv"), "w", newline="") a
 subset = set(open(json.load(open(os.path.join(run, "run.json")))["subset"]).read().split())
 tdir = os.path.join(ev, "targets")
 os.makedirs(tdir, exist_ok=True)
+for old in os.listdir(tdir):
+    if old.endswith(".csv"):
+        os.remove(os.path.join(tdir, old))
 present = []
 for task in TASKS:
     rows = list(csv.DictReader(open(os.path.join(fb, "targets", f"{task}.csv"))))
@@ -110,8 +126,13 @@ for task in TASKS:
 
 if not present:
     sys.exit("no task has a scored target")
-env = {**os.environ, "PATH": args.ost + os.pathsep + os.environ["PATH"]}
-py = os.path.join(args.ost, "python")
+for task in TASKS:
+    for suffix in ("ost", "dockqv2"):
+        stale = os.path.join(ev, NAME, "raw", f"{task}_{suffix}.csv")
+        if os.path.isfile(stale):
+            os.remove(stale)
+env = {**os.environ, "PATH": ost + os.pathsep + os.environ.get("PATH", "")}
+py = os.path.join(ost, "python")
 r = subprocess.run([py, "evaluate.py", "--targets_dir", tdir, "--evaluation_dir", ev, "--algorithm_name", NAME,
                     "--ground_truth_dir", os.path.abspath(args.truth), "--targets", *present],
                    cwd=fb, env=env, capture_output=True, text=True)
@@ -194,18 +215,29 @@ for t in present:
     if not scored[t]:
         continue
     if t in DOCKQ_TASKS:
-        ost = os.path.join(ev, NAME, "raw", f"{t}_ost.csv")
-        if not any(x.get("lddt") is not None and key(x) in want[t] for x in raw_rows(ost)):
+        ost_raw = os.path.join(ev, NAME, "raw", f"{t}_ost.csv")
+        if not any(finite(x.get("lddt")) and key(x) in want[t] for x in raw_rows(ost_raw)):
             continue
     summed.append(t)
 if not summed:
     sys.exit("no task has a scored target")
-r = subprocess.run([py, "task_score_summary.py", "--evaluation_dir", ev, "--target_dir", tdir,
-                    "--output_path", os.path.join(run, "summary.csv"), "--algorithm_names", NAME,
-                    "--targets", *summed, "--metric_type", "rank"], cwd=fb, env=env, capture_output=True, text=True)
-open(os.path.join(ev, "summary.log"), "w").write(r.stdout + r.stderr)
-if r.returncode:
-    sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
+# A successful exit alone cannot distinguish a new summary from one left by a previous run.
+with tempfile.TemporaryDirectory(dir=run) as tmp:
+    summary = os.path.join(tmp, "summary.csv")
+    r = subprocess.run([py, "task_score_summary.py", "--evaluation_dir", ev, "--target_dir", tdir,
+                        "--output_path", summary, "--algorithm_names", NAME,
+                        "--targets", *summed, "--metric_type", "rank"], cwd=fb, env=env, capture_output=True, text=True)
+    with open(os.path.join(ev, "summary.log"), "w") as log:
+        log.write(r.stdout + r.stderr)
+    if r.returncode:
+        sys.exit(f"task_score_summary.py failed (exit {r.returncode}): see {ev}/summary.log")
+    if not os.path.isfile(summary):
+        sys.exit(f"task_score_summary.py did not write summary.csv: see {ev}/summary.log")
+    with open(summary) as f:
+        summary_text = f.read()
+    if not summary_text.strip():
+        sys.exit(f"task_score_summary.py wrote an empty summary.csv: see {ev}/summary.log")
+    os.replace(summary, os.path.join(run, "summary.csv"))
 
 # an unscored one FoldBench cannot score even with the crystal as the prediction (7uyn's modified DNA: DockQ v2 fails on
 # the crystal against itself; 8ork's selenomethionines, which every AF3-family model writes as MET) is no model's
@@ -255,7 +287,7 @@ with open(os.path.join(run, "coverage.csv"), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(cov[0]))
     w.writeheader()
     w.writerows(cov)
-print(open(os.path.join(run, "summary.csv")).read())
+print(summary_text)
 for c in cov:
     print(f"{c['task']:28s} scored {c['scored']} of {c['asked']}"
           + (f"  ({c['unscorable']} unscorable, even the crystal as an AF3-family model writes it: {c['unscorable_ids']})" if c["unscorable"] else ""))

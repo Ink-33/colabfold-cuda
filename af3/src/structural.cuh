@@ -17,10 +17,18 @@ constexpr int DDE_ROLES = 7;
 // template stack does on a trunk short of room (TIGHT_STACK): the whole form's answer (lever "tri.whole") was given
 // for the trunk's smaller pair, and OpenDDE at 512 tokens under a T4's 15 GB took its confidence triangle's whole
 // planes on it and ran out in the fifth (2026-12-01). With the room kept beside a whole form raised to its pair's
+#ifndef LF_DDE_ROOM
+#define LF_DDE_ROOM 8      // (18: the trunk's)
+#endif
+// Short of room is 8 times the structural pair here, where the trunk's 18 counts its MSA stack and templates, which this stage has
+// not: from ~1,000 tokens on 80 GB the refiner and the confidence head ran blocked with most of the card free
 struct StructuralRoom {
-  FloorFor floor; bool was;
-  StructuralRoom(size_t pairs, int C) : floor(pairs, C), was(TIGHT_STACK) { TIGHT_STACK = TIGHT_STACK || shortPair(pairs, C); }
-  ~StructuralRoom() { TIGHT_STACK = was; }
+  struct Times { double was = SHORT_PAIR_TIMES; Times() { SHORT_PAIR_TIMES = std::min<double>(was, LF_DDE_ROOM); } ~Times() { SHORT_PAIR_TIMES = was; } } times;
+  FloorFor floor; bool clearWhole;
+  StructuralRoom(size_t pairs, int C) : floor(pairs, C), clearWhole(shortPair(pairs, C)) {
+    if (clearWhole) LEVERS.erase("tri.whole");
+  }
+  ~StructuralRoom() { if (clearWhole) LEVERS.erase("tri.whole"); }
 };
 inline void swapBatch() {
   std::vector<std::string> keys;
@@ -111,7 +119,7 @@ __global__ void scatterPairK(PT* pair, const float* gathered, const float* proje
     if constexpr (std::is_same_v<PT, float>) {
       *reinterpret_cast<float4*>(pair + (size_t)ij * C + c) = v;
     } else {
-      __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
+      P162 lo = f2p(v.x, v.y), hi = f2p(v.z, v.w);
       uint2 w; w.x = *reinterpret_cast<uint32_t*>(&lo); w.y = *reinterpret_cast<uint32_t*>(&hi);
       *reinterpret_cast<uint2*>(pair + (size_t)ij * C + c) = w;
     }
@@ -203,7 +211,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
         W(E + "sameParentEmbedding"), W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"),
         W(E + "nextBbChainEmbedding"), W(E + "rolePairTypeEmbedding"), n, C, cnt);
     };
-    if (s.pair16) scatter(reinterpret_cast<__nv_bfloat16*>(s.pair)); else scatter(s.pair);
+    if (s.pair16) scatter(reinterpret_cast<P16*>(s.pair)); else scatter(s.pair);
   }
   s.bias = dalloc(pairs);
   attentionBiasK<<<blocks(pairs), 256, 0, STREAM>>>(s.bias, sp, tw, pv, nx, ty, W(E + "attnBiasSameParent"),
@@ -253,6 +261,39 @@ __global__ void ddePairDistK(const float* coords, float* distOut, int* binOut, i
   distOut[ij] = distance;
   binOut[ij] = bin;
 }
+#ifndef LF_DDE_CONF_P16
+#define LF_DDE_CONF_P16 0
+#endif
+template <class SrcT, class DstT>
+__global__ void ddePairInitFromK(float* dstPair, const float* srcPair,
+                                 const float* __restrict__ s1, const float* __restrict__ s2,
+                                 const float* __restrict__ distIn, const int* __restrict__ binIn,
+                                 const float* __restrict__ Wd, const float* __restrict__ Wraw, int n, int C) {
+  if ((C & 3) == 0) {
+    size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t4 >= (size_t)n * n * c4) return;
+    size_t ij = t4 / c4; int c = (int)(t4 % c4) << 2, i = (int)(ij / n), j = (int)(ij % n);
+    float4 p = pairLd4<SrcT>(srcPair, t4 << 2);
+    float4 l = *reinterpret_cast<const float4*>(s1 + (size_t)j * C + c);
+    float4 r = *reinterpret_cast<const float4*>(s2 + (size_t)i * C + c);
+    float4 wr = *reinterpret_cast<const float4*>(Wraw + c);
+    float d = distIn[ij]; int bin = binIn[ij];
+    float4 wd = bin >= 0 ? *reinterpret_cast<const float4*>(Wd + (size_t)bin * C + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    p.x += l.x + r.x + wd.x + d * wr.x;
+    p.y += l.y + r.y + wd.y + d * wr.y;
+    p.z += l.z + r.z + wd.z + d * wr.z;
+    p.w += l.w + r.w + wd.w + d * wr.w;
+    pairSt4<DstT>(dstPair, t4 << 2, p);
+    return;
+  }
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)n * n * C) return;
+  int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
+  int bin = binIn[ij]; float distance = distIn[ij];
+  float v = pairLd<SrcT>(srcPair, t) + s1[(size_t)j * C + c] + s2[(size_t)i * C + c]
+          + (bin >= 0 ? Wd[(size_t)bin * C + c] : 0.f) + distance * Wraw[c];
+  pairSt<DstT>(dstPair, t, v);
+}
 __global__ void ddePairInitK(float* pair, const float* s1, const float* s2, const float* distIn, const int* binIn,
                              const float* Wd, const float* Wraw, int n, int C) {
   if ((C & 3) == 0) {
@@ -294,7 +335,8 @@ __global__ void slotMajorK(const float* w, float* out, int slots, int C, int bin
 struct DdeConfidence { std::vector<float> plddt, pae, pde, tmTerm, tmChain; };
 inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refinedSingle, const float* sInputs,
                                    const float* coords, const float* seqMask, const float* pairMask, const float* bias,
-                                   int n, int dense, int tmTokens, bool consume = false, bool residueTokens = false) {
+                                   int n, int dense, int tmTokens, bool consume = false, bool residueTokens = false,
+                                   bool needPde = true, bool pair16 = false, bool srcPair16 = false) {
   const std::string P = "ddeConfidence.";
   int C = (int)M.meta(P + "pairChannels"), Cs = (int)M.meta(P + "singleChannels"), F = (int)M.meta(P + "singleInputChannels");
   int bins = (int)M.meta(P + "distanceBins"), paeBins = (int)M.meta(P + "paeBins"), pdeBins = (int)M.meta(P + "pdeBins");
@@ -308,11 +350,32 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   float* sn = scratch<float>("dc.singleNorm", (size_t)n * Cs);
   layerNorm2<float, float>(single, sn, n, Cs, P + "inputStrunkLnScale", P + "inputStrunkLnOffset");
   // consume: the refined pair worked on in place - the fold's last head, nothing reads it after (the copy is a whole
-  // f32 pair, 7.7 GB at 1150 residues)
-  float* pair = consume ? const_cast<float*>(refinedPair) : scratch<float>("dc.pair", pairs * C);
-  if (!consume) CK(cudaMemcpyAsync(pair, refinedPair, pairs * C * 4, cudaMemcpyDeviceToDevice, STREAM));
+  // f32 pair, 7.7 GB at 1150 residues). With pair16 (bf16), fused init reads refinedPair directly into bf16 dc.pair
+  // (half the bytes) and runs the pairformer blocks under PAIR16 (Hopper/Ampere bf16 pair kernels).
+  const bool p16 = LF_DDE_CONF_P16 && pair16 && CONF_HALF && bf16Tensor();
+  if (srcPair16 && !p16) { fprintf(stderr, "ddeConfidence: bf16 source pair requires pair16\n"); lfExit(1); }
+  const size_t pairFloats = p16 ? ((pairs * C + 1) / 2) : (pairs * C);
+  float* pair = (consume && (!p16 || srcPair16)) ? const_cast<float*>(refinedPair) : scratch<float>("dc.pair", pairFloats);
+  if (!consume && !p16) CK(cudaMemcpyAsync(pair, refinedPair, pairs * C * 4, cudaMemcpyDeviceToDevice, STREAM));
   float* s12 = scratch<float>("dc.s1", 2 * (size_t)n * C); float *s1 = s12, *s2 = s12 + (size_t)n * C;
+  bool s12Cached = false;
   {
+    struct DdeS12Cache {
+      uint64_t atomGen = ~0ull, scratchRel = ~0ull; int n = 0, C = 0, F = 0;
+      const float* si = nullptr; float* dev = nullptr;
+    };
+    static LF_TLS DdeS12Cache sc;
+    static LF_TLS bool scHooked = false;
+    if (!scHooked) { FORGET_HOOKS.push_back([] { sc = {}; }); scHooked = true; }
+    if (LF_DDE_CONF_P16 && CONF_REUSE && SHARED_SLOT.find("dc.s1") == SHARED_SLOT.end()) {
+      if (sc.atomGen == (uint64_t)SCORE_ATOMS_GEN && sc.scratchRel == SCRATCH_RELEASES &&
+          sc.n == n && sc.C == C && sc.F == F && sc.si == sInputs && sc.dev == s12) s12Cached = true;
+      else sc = { (uint64_t)SCORE_ATOMS_GEN, SCRATCH_RELEASES, n, C, F, sInputs, s12 };
+    } else {
+      sc = {};
+    }
+  }
+  if (!s12Cached) {
     std::string w2 = concatColumns(P + "s12~stack", 1, {{P + "s1", F * C, false}, {P + "s2", F * C, false}});
     const float one = 1.f, zero = 0.f;
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, n, F, &one, W(w2), CUDA_R_32F, C,
@@ -322,24 +385,56 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   }
   float* dists = scratch<float>("dc.dists", pairs); int* dBins = scratch<int>("dc.bins", pairs);
   ddePairDistK<<<blocks(pairs), 256, 0, STREAM>>>(coords, dists, dBins, n, bins);
-  ddePairInitK<<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(pair, s1, s2, dists, dBins, W(P + "distance"), W(P + "distanceRaw"), n, C);
+  const size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
+  if (p16) {
+    if (srcPair16) ddePairInitFromK<P16, P16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, refinedPair, s1, s2, dists, dBins, W(P + "distance"), W(P + "distanceRaw"), n, C);
+    else           ddePairInitFromK<float, P16><<<blocks(initGrid), 256, 0, STREAM>>>(pair, refinedPair, s1, s2, dists, dBins, W(P + "distance"), W(P + "distanceRaw"), n, C);
+  } else {
+    ddePairInitK<<<blocks(initGrid), 256, 0, STREAM>>>(pair, s1, s2, dists, dBins, W(P + "distance"), W(P + "distanceRaw"), n, C);
+  }
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
-  for (int k = 0; M.has(P + "blocks." + std::to_string(k) + ".singleChannels"); ++k) {
-    std::string B = P + "blocks." + std::to_string(k);
-    if (CONF_HALF) pairformerBlockAt<half>(pair, sn, pairMask, seqMask, n, C, Cs, B, swap, divide, bias);
-    else pairformerBlockAt<float>(pair, sn, pairMask, seqMask, n, C, Cs, B, swap, divide, bias);
+  {
+    struct Pair16Scope {
+      bool active, was;
+      explicit Pair16Scope(bool on) : active(on), was(PAIR16) { if (active) PAIR16 = true; }
+      ~Pair16Scope() { if (active) PAIR16 = was; }
+    };
+    struct ForkScope {
+      bool on, prevFork, prevEager;
+      explicit ForkScope(bool enable) : on(enable), prevFork(ST_FORK), prevEager(ST_EAGER_LOOP) {
+        if (on) { ST_FORK = true; ST_EAGER_LOOP = true; }
+      }
+      ~ForkScope() {
+        if (on) {
+          if (tin90::LNH.want) tin90::lnhStandalone();
+          ST_FORK = prevFork; ST_EAGER_LOOP = prevEager; singleTrackJoin();
+        }
+      }
+    };
+    Pair16Scope scope(p16);
+#if LF_MXFP8_TRIOUT_SM12 && defined(LF_AF3_MAIN_TU)
+    mx8to12::Conf16Scope mx8to12Conf16Scope;
+#endif
+    int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".singleChannels")) ++nb;
+    ForkScope forkScope(p16 && nb > 1 && mg::WORLD == 1 && !STAGES && !bias && !shortPair(pairs, C));
+    for (int k = 0; k < nb; ++k) {
+      std::string B = P + "blocks." + std::to_string(k);
+      if (CONF_HALF) pairformerBlockAt<half>(pair, sn, pairMask, seqMask, n, C, Cs, B, swap, divide, bias);
+      else pairformerBlockAt<float>(pair, sn, pairMask, seqMask, n, C, Cs, B, swap, divide, bias);
+    }
   }
   // PAE from the pair, PDE from the symmetrised pair; 64 bins over [0, 32], softmax against centres - in blocks of
   // rows (each pair's LayerNorm, projection and expectation are its own, so byte-identical): the symmetrised and the
   // LayerNorm'd pair whole were two more f32 copies of the pair beside it and the refined one, 7.7 GB each at 1150
   // residues (2236 structural tokens), which is what ran out of a 40 GB card
   DdeConfidence out;
-  int NB = std::max(paeBins, pdeBins);
+  int NB = needPde ? std::max(paeBins, pdeBins) : paeBins;
   const size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(C, NB))));
   float* ln = scratch<float>("dc.ln", R * n * C);
-  float* sym = scratch<float>("dc.sym", R * n * C);
+  float* sym = needPde ? scratch<float>("dc.sym", R * n * C) : nullptr;
   float* logits = scratch<float>("dc.logits", R * n * NB);
-  float* pde = scratch<float>("dc.pde", pairs); float* pae = scratch<float>("dc.pae", pairs);
+  float* pde = needPde ? scratch<float>("dc.pde", pairs) : nullptr;
+  float* pae = scratch<float>("dc.pae", pairs);
   float* tm = scratch<float>("dc.tm", pairs);
   float* tmc = scratch<float>("dc.tmChain", pairs);
   auto centresFor = [](int nb) {
@@ -366,24 +461,34 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
     const int* parent = M.i("structural.parent"); const int* asym = M.i("batch.asymId"); const float* rseq = M.f("batch.seqMask");
     std::vector<int> chainRes(nRes); for (int r = 0; r < nRes; ++r) chainRes[r] = rseq[r] > 0 ? asym[r] : -1;
     ChainTm residues = chainTmTables(chainRes.data(), rseq, nRes, paeC.data(), paeBins, "dc.res");   // (the tables: residue counts)
-    std::vector<int> resOf(nRes, -1);
-    CK(cudaMemcpy(resOf.data(), residues.chainOf, nRes * sizeof(int), cudaMemcpyDeviceToHost));
-    std::vector<int> of(n);
-    for (int i = 0; i < n; ++i) of[i] = residueTokens ? resOf[i] : parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1;
     ct = residues;
-    ct.chainOf = scratch<int>("dc.chainOf", n);
-    CK(cudaMemcpy(ct.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice));
+    if (!residueTokens) {
+      std::vector<int> resOf(nRes, -1);
+      CK(cudaMemcpy(resOf.data(), residues.chainOf, nRes * sizeof(int), cudaMemcpyDeviceToHost));
+      std::vector<int> of(n);
+      for (int i = 0; i < n; ++i) of[i] = parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1;
+      ct.chainOf = scratch<int>("dc.chainOf", n);
+      CK(cudaMemcpyAsync(ct.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    }
   }
   for (size_t r0 = 0; r0 < (size_t)n; r0 += R) {
     size_t r = std::min(R, (size_t)n - r0), rows = r * n, p0 = r0 * n;
-    symmetriseRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(pair, sym, n, C, r0, r);
-    layerNorm2<float, float>(sym, ln, rows, C, P + "pdeLnScale", P + "pdeLnOffset");
-    linear<float, float>(ln, logits, rows, C, pdeBins, P + "pde");
-    expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pde + p0, nullptr, rows, pdeBins, dPde, 0, 1.f);
-    layerNorm2<float, float>(pair + p0 * C, ln, rows, C, P + "paeLnScale", P + "paeLnOffset");
+    if (needPde) {
+      if (p16) symmetriseRowsK<P16><<<blocks(rows * C), 256, 0, STREAM>>>(pair, sym, p0, rows, n, C);
+      else     symmetriseRowsK<<<blocks(rows * C), 256, 0, STREAM>>>(pair, sym, n, C, r0, r);
+      layerNorm2<float, float>(sym, ln, rows, C, P + "pdeLnScale", P + "pdeLnOffset");
+      linear<float, float>(ln, logits, rows, C, pdeBins, P + "pde");
+      expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pde + p0, nullptr, rows, pdeBins, dPde, 0, 1.f);
+    }
+    if (p16) layerNorm2<P16, float>(reinterpret_cast<const P16*>(pair) + p0 * C, ln, rows, C, P + "paeLnScale", P + "paeLnOffset");
+    else     layerNorm2<float, float>(pair + p0 * C, ln, rows, C, P + "paeLnScale", P + "paeLnOffset");
     linear<float, float>(ln, logits, rows, C, paeBins, P + "pae");
-    expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pae + p0, nullptr, rows, paeBins, dPae, 0, 1.f, tm + p0, dPer);
-    tmChainK<<<blocks(rows), 256, 0, STREAM>>>(logits, tmc + p0, rows, p0, n, paeBins, ct.chainOf, ct.nc, ct.tables);
+    if (paeBins == 64) {
+      expectationTmChain64K<<<blocks(rows), 256, 0, STREAM>>>(logits, pae + p0, nullptr, rows, p0, n, dPae, tm + p0, dPer, tmc + p0, ct.chainOf, ct.nc, ct.tables);
+    } else {
+      expectationK<<<blocks(rows), 256, 0, STREAM>>>(logits, pae + p0, nullptr, rows, paeBins, dPae, 0, 1.f, tm + p0, dPer);
+      tmChainK<<<blocks(rows), 256, 0, STREAM>>>(logits, tmc + p0, rows, p0, n, paeBins, ct.chainOf, ct.nc, ct.tables);
+    }
   }
   // pLDDT per atom: the token's normalised single against the matrix of the atom's dense slot
   std::string wk = P + "plddtWeight~slotMajor";
@@ -398,8 +503,9 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   linear<float, float>(sln, pl, n, Cs, slots * PB, wk);
   float* plddt = scratch<float>("dc.plddt", (size_t)n * slots);
   expectationK<<<blocks((size_t)n * slots), 256, 0, STREAM>>>(pl, plddt, nullptr, (size_t)n * slots, PB, dpc, 0, 100.f);
-  out.pde.resize(pairs); out.pae.resize(pairs); out.tmTerm.resize(pairs); out.tmChain.resize(pairs); out.plddt.resize((size_t)n * slots);
-  CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
+  if (needPde) out.pde.resize(pairs);
+  out.pae.resize(pairs); out.tmTerm.resize(pairs); out.tmChain.resize(pairs); out.plddt.resize((size_t)n * slots);
+  if (needPde) CK(cudaMemcpyAsync(out.pde.data(), pde, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.pae.data(), pae, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.tmTerm.data(), tm, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(out.tmChain.data(), tmc, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));

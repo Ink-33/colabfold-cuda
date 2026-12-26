@@ -73,7 +73,7 @@ inline Layout makeLayout(const of3::Layout& L, const int* names, const int* aaty
       B.rep[t] = B.center[t] = first;
       size_t c = 0; while (c < byAsym.size() && byAsym[c].first != L.asym[t]) ++c;
       if (c == byAsym.size()) byAsym.push_back({L.asym[t], {}});
-      byAsym[c].second.push_back(first);
+      if (first >= 0) byAsym[c].second.push_back(first);
       continue;
     }
     B.polymer[t] = 1;
@@ -167,6 +167,8 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
         double e = 0, de = 0;
         for (double c : {0.5, 1.0, 2.0, 4.0}) { const double s = 1 / (1 + std::exp(-(c - del))); e += s / 4; de -= s * (1 - s) / 4; }
         num += e; cnt += 1;
+        // Count the pair, but take the zero subgradient of the shifted norm or absolute error at zero.
+        if (t_.dp == 0 || t_.dp == dg) continue;
         t_.g = de * (t_.dp > dg ? 1 : -1);    // d e / d dp
         terms.push_back(t_);
       }
@@ -184,6 +186,8 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
 
 // ---------------------------------------------------------------- distogram (distogram_loss, one conformer)
 inline int edgeBin(double v, double lo, double hi, int K) {      // (v > linspace(lo, hi, K - 1)).sum()
+  if (K <= 1) return 0;
+  if (K == 2) return v > lo ? 1 : 0;
   int b = 0; for (int k = 0; k < K - 1; ++k) b += v > lo + (hi - lo) * k / (K - 2);
   return b;
 }
@@ -241,6 +245,14 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
   return sum / den;
 }
 
+inline int errBin(double e, int K) {
+  if (K <= 1) return 0;
+  if (!(e >= 0)) return K - 1;
+  const double scaled = e * K / 32.0;
+  if (!std::isfinite(scaled) || scaled >= K - 1) return K - 1;
+  return std::max(0, (int)std::floor(scaled));
+}
+
 // PDE: logits [n * n * K]
 template <class R> inline double pdeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
@@ -254,7 +266,7 @@ template <class R> inline double pdeLoss(const Layout& B, const std::vector<doub
       if (!ok[i] || !ok[j]) continue;
       const double e = std::fabs(dist(xt, B.rep[i], B.rep[j]) - dist(x, B.rep[i], B.rep[j]));
       const size_t ij = (size_t)i * n + j;
-      part += crossEntropy(logits + ij * K, K, std::min(K - 1, (int)std::floor(e * K / 32.0)), scale / den, g ? g + ij * K : nullptr);
+      part += crossEntropy(logits + ij * K, K, errBin(e, K), scale / den, g ? g + ij * K : nullptr);
     }
     return part;
   });
@@ -263,6 +275,7 @@ template <class R> inline double pdeLoss(const Layout& B, const std::vector<doub
 
 // compute_collinear_mask: the arms b - a and b - c
 inline bool notCollinear(const std::vector<double>& x, const std::array<int, 3>& f) {
+  if (f[0] < 0 || f[1] < 0 || f[2] < 0) return false;
   double v1[3], v2[3], n1 = 0, n2 = 0;
   for (int p = 0; p < 3; ++p) { v1[p] = x[f[1] * 3 + p] - x[f[0] * 3 + p]; v2[p] = x[f[1] * 3 + p] - x[f[2] * 3 + p]; n1 += v1[p] * v1[p]; n2 += v2[p] * v2[p]; }
   n1 = std::sqrt(n1); n2 = std::sqrt(n2);
@@ -322,23 +335,25 @@ template <class R> inline double paeLoss(const Layout& B, const std::vector<doub
   std::vector<char> frameOk(n, 0);
   for (int t = 0; t < n; ++t) {
     const bool found = B.L->ligand[t] ? B.ligandChain[t] >= 0 : B.hasFrame[t];
-    frameOk[t] = found && gm[fg[t][0]] > 0 && gm[fg[t][1]] > 0 && gm[fg[t][2]] > 0 && cg[t];
+    const bool valid = fg[t][0] >= 0 && fg[t][1] >= 0 && fg[t][2] >= 0 && fp[t][0] >= 0 && fp[t][1] >= 0 && fp[t][2] >= 0;
+    frameOk[t] = found && valid && gm[fg[t][0]] > 0 && gm[fg[t][1]] > 0 && gm[fg[t][2]] > 0 && cg[t];
   }
   std::vector<char> rowOk(n);
   for (int i = 0; i < n; ++i) rowOk[i] = frameOk[i] && cg[i] && cp[i];
-  double cnt = 0; for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) cnt += rowOk[i] && gm[fg[j][1]] > 0;
+  auto targetOk = [&](int j) { return fg[j][1] >= 0 && fp[j][1] >= 0 && gm[fg[j][1]] > 0; };
+  double cnt = 0; for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) cnt += rowOk[i] && targetOk(j);
   const double den = 1e-7 + cnt;
   const double sum = rowsInParallel(n, [&](size_t i0, size_t i1) {
     double part = 0;
     for (int i = (int)i0; i < (int)i1; ++i) {
       if (!rowOk[i]) continue;
       for (int j = 0; j < n; ++j) {
-        if (!(gm[fg[j][1]] > 0)) continue;
+        if (!targetOk(j)) continue;
         double a[3], b[3];
         inFrame(xt, fg[i], fg[j][1], a); inFrame(x, fp[i], fp[j][1], b);
         const double e = std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]) + 1e-8);
         const size_t ij = (size_t)i * n + j;
-        part += crossEntropy(logits + ij * K, K, std::min(K - 1, (int)std::floor(e * K / 32.0)), scale / den, g ? g + ij * K : nullptr);
+        part += crossEntropy(logits + ij * K, K, errBin(e, K), scale / den, g ? g + ij * K : nullptr);
       }
     }
     return part;

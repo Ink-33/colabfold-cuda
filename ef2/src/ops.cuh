@@ -2,6 +2,7 @@
 // with (ef2/oracle.py). Shared infrastructure - the exported model file, device weights,
 // scratch, cuBLAS - is af3's.
 #pragma once
+#define LF_EF2_BUILD 1      // (af3/src/pairtrack.cuh: this build brings its own weight accessors and pool to ef2/src/pair90.cuh)
 #include "../../af3/src/common.cuh"
 
 inline bool FAST = false;
@@ -465,6 +466,24 @@ __global__ void swigluK(const float* __restrict__ h, TY* __restrict__ g, size_t 
   float v = siluF(h[r * 2 * F + c]) * h[r * 2 * F + F + c];
   if constexpr (std::is_same_v<TY, half>) g[t] = __float2half(v);
   else g[t] = v;
+}
+
+// 16-byte vectorised SwiGLU of f16 rows (8 halves/thread): [rows][2F] -> [rows][F], (F & 7) == 0
+// (the sigmoid as sigmH: one special-function instruction, its error below the f16 this is rounded to)
+__global__ void swigluRowsH8K(const half* __restrict__ h, half* __restrict__ g, size_t rows, int F) {
+  const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned f8 = (unsigned)F >> 3;
+  if (t >= rows * (size_t)f8) return;
+  const size_t r = t / f8; const unsigned c8 = (unsigned)(t - r * f8);
+  const uint4* hr = reinterpret_cast<const uint4*>(h + r * 2 * F);
+  const uint4 a = __ldg(hr + c8), b = __ldg(hr + f8 + c8);
+  auto pair = [](uint32_t ax, uint32_t bx) -> uint32_t {
+    const float2 af = __half22float2(*reinterpret_cast<const __half2*>(&ax));
+    const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bx));
+    const __half2 o = __floats2half2_rn(af.x * sigmH(af.x) * bf.x, af.y * sigmH(af.y) * bf.y);
+    return *reinterpret_cast<const uint32_t*>(&o);
+  };
+  reinterpret_cast<uint4*>(g)[t] = make_uint4(pair(a.x, b.x), pair(a.y, b.y), pair(a.z, b.z), pair(a.w, b.w));
 }
 
 // ---------------------------------------------------------------- checks

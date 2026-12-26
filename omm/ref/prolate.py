@@ -15,22 +15,25 @@ def psi0_exact(c, x):
     out = np.zeros_like(x)
     m = np.abs(x) < 1
     out[m] = pro_ang1(0, 0, c, x[m])[0]
+    out[np.isnan(x)] = np.nan
     return out
 
 _fits = {}
 def psi0_poly(c, deg=22):
     """psi_0^c on [-1,1] as a polynomial in u = x^2 (it is even): coefficients, lowest first, fitted on Chebyshev
     nodes in u. The form the CUDA kernels evaluate (Horner in u)."""
-    if c not in _fits:
+    key = (float(c), int(deg))
+    if key not in _fits:
         u = 0.5*(1 - np.cos(np.pi*(np.arange(400) + 0.5)/400))
         y = psi0_exact(c, np.sqrt(u)*0.9999999999)
-        _fits[c] = np.polynomial.chebyshev.Chebyshev.fit(u, y, deg, domain=[0, 1]).convert(kind=np.polynomial.Polynomial).coef
-    return _fits[c]
+        _fits[key] = np.polynomial.chebyshev.Chebyshev.fit(u, y, deg, domain=[0, 1]).convert(kind=np.polynomial.Polynomial).coef
+    return _fits[key]
 
 def psi0(c, x):
     x = np.asarray(x, float)
     u = x*x
-    return np.where(u < 1, np.polynomial.polynomial.polyval(np.minimum(u, 1), psi0_poly(c)), 0.0)
+    val = np.where(u < 1, np.polynomial.polynomial.polyval(np.minimum(u, 1), psi0_poly(c)), 0.0)
+    return np.where(np.isnan(x), np.nan, val)
 
 class Prolate:
     """chi, g, and chihat for shape parameter c, by Gauss-Legendre quadrature on [-1,1]."""
@@ -51,7 +54,8 @@ class Prolate:
     def dpsi(self, x):
         """d psi_0^c / dx = 2x sum k a_k x^(2k-2), zero outside [-1,1]"""
         x = np.asarray(x, float); u = x*x; a = psi0_poly(self.c); k = np.arange(1, len(a))
-        return np.where(u < 1, 2*x*np.polynomial.polynomial.polyval(np.minimum(u, 1), k*a[1:]), 0.0)
+        val = np.where(u < 1, 2*x*np.polynomial.polynomial.polyval(np.minimum(u, 1), k*a[1:]), 0.0)
+        return np.where(np.isnan(x), np.nan, val)
     def chihat(self, k):
         """int chi(x) e^{-ikx} dx (real, even)"""
         k = np.asarray(k, float)

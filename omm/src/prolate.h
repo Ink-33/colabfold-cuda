@@ -22,29 +22,42 @@ struct Prolate {
     std::vector<double> gx, gw; // Gauss-Legendre nodes and weights on [-1,1], for chihat
 
     explicit Prolate(double c_, int terms = 48, int degree = 14) : c(c_) {
+        const double c2 = c_ * c_;
+        if (!std::isfinite(c_) || !std::isfinite(c2)) throw std::invalid_argument("Prolate: c must be finite with finite c^2");
+        if (terms <= 0) throw std::invalid_argument("Prolate: terms must be positive");
+        if (degree < 0) throw std::invalid_argument("Prolate: degree must be non-negative");
         const int M = terms;
-        std::vector<double> d(M), e(M, 0.0);   // diagonal, superdiagonal (n = 2k)
-        for (int k = 0; k < M; k++) {
-            double n = 2.0 * k;
-            d[k] = n * (n + 1) + c * c * (2 * n * n + 2 * n - 1) / ((2 * n + 3) * (2 * n - 1));
-            if (k + 1 < M) e[k] = c * c * (n + 1) * (n + 2) / ((2 * n + 3) * std::sqrt((2 * n + 1) * (2 * n + 5)));
-        }
-        b.assign(M, 1.0);
-        for (int it = 0; it < 200; it++) {            // inverse iteration: solve L y = b (Thomas), normalise
-            std::vector<double> cp(M), dp(M);
-            cp[0] = e[0] / d[0]; dp[0] = b[0] / d[0];
-            for (int k = 1; k < M; k++) {
-                double m = d[k] - e[k - 1] * cp[k - 1];
-                cp[k] = e[k] / m; dp[k] = (b[k] - e[k - 1] * dp[k - 1]) / m;
+        if (c2 <= 1e-30) {
+            // For c^2 <= 1e-30, |b[1]/b[0]| < 5e-32 << DBL_EPSILON; avoid tiny-c^2 0/0 or y[0]^2 overflow in Thomas solve.
+            b.assign(M, 0.0);
+            b[0] = 1.0;
+        } else {
+            std::vector<double> d(M), e(M, 0.0);   // diagonal, superdiagonal (n = 2k)
+            for (int k = 0; k < M; k++) {
+                double n = 2.0 * k;
+                d[k] = n * (n + 1) + c2 * (2 * n * n + 2 * n - 1) / ((2 * n + 3) * (2 * n - 1));
+                if (k + 1 < M) e[k] = c2 * (n + 1) * (n + 2) / ((2 * n + 3) * std::sqrt((2 * n + 1) * (2 * n + 5)));
             }
-            std::vector<double> y(M);
-            y[M - 1] = dp[M - 1];
-            for (int k = M - 2; k >= 0; k--) y[k] = dp[k] - cp[k] * y[k + 1];
-            double nrm = 0; for (double v : y) nrm += v * v;
-            nrm = std::sqrt(nrm);
-            double change = 0;
-            for (int k = 0; k < M; k++) { double v = y[k] / nrm; change += std::fabs(v - b[k]); b[k] = v; }
-            if (change < 1e-15) break;
+            b.assign(M, 1.0);
+            for (int it = 0; it < 200; it++) {            // inverse iteration: solve L y = b (Thomas), normalise
+                std::vector<double> cp(M), dp(M);
+                cp[0] = e[0] / d[0]; dp[0] = b[0] / d[0];
+                for (int k = 1; k < M; k++) {
+                    double m = d[k] - e[k - 1] * cp[k - 1];
+                    cp[k] = e[k] / m; dp[k] = (b[k] - e[k - 1] * dp[k - 1]) / m;
+                }
+                std::vector<double> y(M);
+                y[M - 1] = dp[M - 1];
+                for (int k = M - 2; k >= 0; k--) y[k] = dp[k] - cp[k] * y[k + 1];
+                double maxAbs = 0; for (double v : y) maxAbs = std::fmax(maxAbs, std::fabs(v));
+                if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) throw std::invalid_argument("Prolate: non-finite eigenvector");
+                double sumSq = 0; for (double v : y) { double s = v / maxAbs; sumSq += s * s; }
+                double nrm = maxAbs * std::sqrt(sumSq);
+                if (!(nrm > 0.0) || !std::isfinite(nrm)) throw std::invalid_argument("Prolate: non-finite norm");
+                double change = 0;
+                for (int k = 0; k < M; k++) { double v = y[k] / nrm; change += std::fabs(v - b[k]); b[k] = v; }
+                if (change < 1e-15) break;
+            }
         }
         if (eval_series(0.0) < 0) for (double& v : b) v = -v;
         mass = std::sqrt(2.0) * b[0];                 // only Pb_0 integrates to nonzero: sqrt(1/2) * 2

@@ -448,12 +448,15 @@ inline void globalAttentionFused(float* msa, const float* msaMask, int L, int N,
                                                      msa, L, N, ROWS_OUT);
 }
 
-// The extra stack's row attention, its two projections fused the same way (C = 64, 8 heads of 8, unpadded):
-//   lnQkvg64:   LN(msa row) and its q/k/v/gate projection in one pass - af3's gridInK at 64 channels and 256
-//               columns, the gate's bias in its epilogue - where a LayerNorm pass and cuBLAS's GEMM wrote and read
-//               the LN'd rows (0.38 + 0.81 ms a call at 261 residues)
-//   projAdd64K: y[r] += x[r] Wo + bo, the attention's output projection added into the f32 MSA in one pass, where
-//               cuBLASLt's f32-output GEMM ran a GEMM and then its epilogue over the whole MSA (0.62 + 0.93 ms)
+// The extra stack's row attention, its two projections fused the same way (C = 64, 8 heads of 8, unpadded or
+// zero-padded to 16 on Hopper):
+//   lnQkvg64:   LN(msa row) and its q/k/v/gate projection in one pass - af3's gridInK at 64 channels and NQ (256 or
+//               512) columns, the gate's bias in its epilogue - where a LayerNorm pass and cuBLAS's GEMM wrote and
+//               read the LN'd rows (0.38 + 0.81 ms a call at 261 residues)
+//   projAdd64K: y[r] += x[r] Wo + bo, the attention's output projection added into the f32 MSA in one pass (with
+//               PAD16=true reading the 8 live halfs of each 16-wide padded head directly), where cuBLASLt's
+//               f32-output GEMM ran a GEMM and then its epilogue over the whole MSA (0.62 + 0.93 ms)
+template <int NQ = 256>
 inline void lnQkvg64(const float* x, const float* lnS, const float* lnO, const half* W, const float* qb, half* out,
                      size_t q0, size_t rows) {
   // (on a Volta gridInK reads its weight in the m8 tile layout - gridInTilesT's transpose of it, af3/src/fusedtriangle.cuh,
@@ -462,20 +465,24 @@ inline void lnQkvg64(const float* x, const float* lnS, const float* lnO, const h
   // flashNarrow is false wherever flashRegStaged() is - a Volta. This stops the edit that makes it reachable instead
   // of a fold that reads a plain weight as tiles.)
   if (m8Runnable()) { fprintf(stderr, "af2: the extra MSA's fused q/k/v/gate projection has no tiled weight on a V100\n"); lfExit(1); }
-  constexpr int C = 64, NQ = 256, WARPS = 8, NC = 64, R = 16 * WARPS;
+  constexpr int C = 64, WARPS = 8, NC = 64, R = 16 * WARPS;
   const size_t smem = (size_t)R * (C + 8) * 2 + (size_t)2 * C * (NC + 8) * 2 + (size_t)C * 24 * 2;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((gridInK<C, NQ, WARPS, float, NC>), (int)smem); attr = true; }
   gridInK<C, NQ, WARPS, float, NC><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       x, lnS, lnO, W, out, 1, q0, rows, false, nullptr, nullptr, 0, 0, false, qb);
 }
-template <int WARPS>
+template <int WARPS, bool PAD16 = false>
 __global__ void __launch_bounds__(WARPS * 32, 4) projAdd64K(const half* __restrict__ x, const half* __restrict__ wo,
     const float* __restrict__ bo, float* __restrict__ y, size_t rows) {
   constexpr int K = 64, C = 64, LDW = C + 8, LDX = K + 8;
   __shared__ __align__(16) half Ws[K * LDW];
   __shared__ __align__(16) half Xs[WARPS][16 * LDX];
-  for (int t = threadIdx.x; t < K * C; t += WARPS * 32) Ws[(t / C) * LDW + t % C] = wo[t];
+  for (int t = threadIdx.x; t < K * C; t += WARPS * 32) {
+    const int k = t / C, c = t % C;
+    const int kSrc = PAD16 ? ((k >> 3) * 16 + (k & 7)) : k;
+    Ws[k * LDW + c] = wo[kSrc * C + c];
+  }
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, tok = lane >> 1, hf = lane & 1;
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
@@ -489,7 +496,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4) projAdd64K(const half* __restri
     const size_t r = tile0 * 16 + tok;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-      xn[i] = r < rows ? *reinterpret_cast<const uint4*>(x + r * K + hf * 32 + 8 * i) : make_uint4(0, 0, 0, 0);
+      xn[i] = r < rows ? *reinterpret_cast<const uint4*>(PAD16 ? (x + r * 128 + (hf * 4 + i) * 16) : (x + r * K + hf * 32 + 8 * i)) : make_uint4(0, 0, 0, 0);
   }
   for (size_t tile = tile0; tile * 16 < rows; tile += stepT) {
     const size_t r0 = tile * 16;
@@ -504,7 +511,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4) projAdd64K(const half* __restri
       const size_t rn = (tile + stepT) * 16 + tok;
 #pragma unroll
       for (int i = 0; i < 4; ++i)
-        xn[i] = rn < rows ? *reinterpret_cast<const uint4*>(x + rn * K + hf * 32 + 8 * i) : make_uint4(0, 0, 0, 0);
+        xn[i] = rn < rows ? *reinterpret_cast<const uint4*>(PAD16 ? (x + rn * 128 + (hf * 4 + i) * 16) : (x + rn * K + hf * 32 + 8 * i)) : make_uint4(0, 0, 0, 0);
     }
     float acc[C / 8][4] = {};
     uint32_t f[2][4];
@@ -534,10 +541,11 @@ __global__ void __launch_bounds__(WARPS * 32, 4) projAdd64K(const half* __restri
     }
   }
 }
+template <bool PAD16 = false>
 inline void projAdd64(const half* x, const half* wo, const float* bo, float* y, size_t rows) {
   constexpr int WARPS = 4;
   const size_t tiles = (rows + 15) / 16;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   const unsigned grid = (unsigned)std::min<size_t>((tiles + WARPS - 1) / WARPS, (size_t)sms * 16);
-  projAdd64K<WARPS><<<grid, WARPS * 32, 0, STREAM>>>(x, wo, bo, y, rows);
+  projAdd64K<WARPS, PAD16><<<grid, WARPS * 32, 0, STREAM>>>(x, wo, bo, y, rows);
 }

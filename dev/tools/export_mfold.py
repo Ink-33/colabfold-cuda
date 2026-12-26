@@ -40,13 +40,31 @@ Entries (f/ prefix, as ef2's F() reads them):
 import glob, json, os, re, sys
 import numpy as np
 
-args = [x for x in sys.argv[1:] if not x.startswith("--")]
-opts = dict(x[2:].split("=", 1) for x in sys.argv[1:] if x.startswith("--") and "=" in x)
 HERE = os.path.dirname(os.path.abspath(__file__))
-out_dir = args[0] if args else os.path.join(HERE, "..", "..", "weights", "mfold")
-src = os.path.expanduser(opts.get("weights", "~/.cache/localfold/mfold-checkpoint"))
-nickname = opts.get("model", "contacts-v1-exp277-m2-p06-full-epoch-1.5B")
-REPO, PREFIX = "buckets/open-athena/MarinFold", "checkpoints/%s/hf" % nickname
+DEFAULT_MODEL = "contacts-v1-exp277-m2-p06-full-epoch-1.5B"
+REPO = "buckets/open-athena/MarinFold"
+PREFIX = "checkpoints/%s/hf" % DEFAULT_MODEL
+
+
+def parse_args(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    positional, opts = [], {}
+    for tok in argv:
+        if tok.startswith("--"):
+            if "=" not in tok:
+                raise SystemExit("expected --key=value, got %r (supported: --weights=<dir>, --model=<nickname>)" % tok)
+            k, v = tok[2:].split("=", 1)
+            if k not in ("weights", "model") or not v:
+                raise SystemExit("unknown or empty option %r (supported: --weights=<dir>, --model=<nickname>)" % tok)
+            opts[k] = v
+        else:
+            positional.append(tok)
+    if len(positional) > 1:
+        raise SystemExit("unexpected extra positional arguments: %r" % (positional[1:],))
+    out_dir = positional[0] if positional else os.path.join(HERE, "..", "..", "weights", "mfold")
+    src = os.path.expanduser(opts.get("weights", "~/.cache/localfold/mfold-checkpoint"))
+    nickname = opts.get("model", DEFAULT_MODEL)
+    return out_dir, src, nickname
 
 # the amino acids in the vocabulary's order (contacts_v1/vocab.py AMINO_ACIDS), one letter -> three
 AA = {"A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS", "Q": "GLN", "E": "GLU", "G": "GLY",
@@ -56,15 +74,32 @@ FRAME = {"contactsV1": "<contacts-v1>", "beginSequence": "<begin_sequence>", "be
          "contact": "<contact>", "end": "<end>", "nTerm": "<n-term>", "cTerm": "<c-term>", "unk": "<UNK>"}
 
 
-def find_checkpoint(path):
-    """<path> itself if it holds the checkpoint, else download the HF bucket folder into it."""
-    if glob.glob(os.path.join(path, "*.safetensors")):
+def shard_paths(path):
+    return glob.glob(os.path.join(glob.escape(os.fspath(path)), "*.safetensors"))
+
+
+def find_checkpoint(path, prefix=None):
+    """<path> itself or a cached download subfolder if it holds the checkpoint, else download the HF bucket folder."""
+    prefix = PREFIX if prefix is None else prefix
+    if shard_paths(path):
         return path
+    cached_root = os.path.join(path, prefix)
+    if shard_paths(cached_root):
+        return cached_root
+    if os.path.isdir(cached_root):
+        cached_steps = []
+        for entry in os.listdir(cached_root):
+            m = re.fullmatch(r"step-(\d+)", entry)
+            cand = os.path.join(cached_root, entry)
+            if m and os.path.isdir(cand) and shard_paths(cand):
+                cached_steps.append((int(m.group(1)), cand))
+        if cached_steps:
+            return max(cached_steps, key=lambda item: item[0])[1]
     from huggingface_hub import list_bucket_tree, sync_bucket      # (a bucket is not a model repo: snapshot_download refuses its name)
     # (MarinFold publishes a checkpoint as hf/step-<N>/: the newest alone is fetched)
-    files = list_bucket_tree(REPO.split("/", 1)[1], PREFIX, recursive=True)
+    files = list_bucket_tree(REPO.split("/", 1)[1], prefix, recursive=True)
     steps = [n for f in files for n in re.findall(r"/hf/step-(\d+)/", f.path)]
-    folder = "%s/step-%s" % (PREFIX, max(steps, key=int)) if steps else PREFIX
+    folder = "%s/step-%s" % (prefix, max(steps, key=int)) if steps else prefix
     print("downloading %s/%s -> %s" % (REPO, folder, path), flush=True)
     sub = os.path.join(path, folder)
     os.makedirs(sub, exist_ok=True)
@@ -75,7 +110,7 @@ def find_checkpoint(path):
 def read_tensors(path):
     from safetensors.numpy import load_file
     t = {}
-    for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+    for f in sorted(shard_paths(path)):
         t.update(load_file(f))
     if not t:
         raise SystemExit("no *.safetensors in %s" % path)
@@ -87,7 +122,8 @@ def token_ids(path):
     tj = os.path.join(path, "tokenizer.json")
     if not os.path.exists(tj):
         raise SystemExit("no tokenizer.json in %s" % path)
-    spec = json.load(open(tj))
+    with open(tj) as f:
+        spec = json.load(f)
     if spec["model"]["type"] != "WordLevel":
         raise SystemExit("tokenizer is %s, not WordLevel - the port's encoder assumes one token a word"
                          % spec["model"]["type"])
@@ -126,9 +162,12 @@ def rope_meta(cfg):
                                              cfg["max_position_embeddings"])) if kind == "llama3" else 0.0}
 
 
-def main():
-    path = find_checkpoint(src)
-    cfg = json.load(open(os.path.join(path, "config.json")))
+def main(argv=None):
+    out_dir, src, nickname = parse_args(argv)
+    prefix = "checkpoints/%s/hf" % nickname
+    path = find_checkpoint(src, prefix=prefix)
+    with open(os.path.join(path, "config.json")) as f:
+        cfg = json.load(f)
     if cfg["architectures"] != ["Qwen3ForCausalLM"]:
         raise SystemExit("architecture %r is not Qwen3ForCausalLM" % (cfg["architectures"],))
     if cfg.get("tie_word_embeddings"):
@@ -172,7 +211,9 @@ def main():
 
     os.makedirs(out_dir, exist_ok=True)
     lines, total = [], 0
-    with open(os.path.join(out_dir, "model.bin"), "wb") as f:
+    bin_path = os.path.join(out_dir, "model.bin")
+    idx_path = os.path.join(out_dir, "model.idx")
+    with open(bin_path + ".part", "wb") as f:
         for name, arr in entries:
             lines.append("t %s %d %d" % (name, f.tell() // 4, arr.size))
             for k, dim in enumerate(arr.shape):
@@ -181,9 +222,11 @@ def main():
             f.write(arr.tobytes())
             total += arr.size
         size = f.tell()
+    os.replace(bin_path + ".part", bin_path)
     lines += ["m meta/%s %r" % (k, x) for k, x in meta.items()]
-    with open(os.path.join(out_dir, "model.idx"), "w") as f:
+    with open(idx_path + ".part", "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    os.replace(idx_path + ".part", idx_path)
     print("wrote %s: %d tensors, %.3f G parameters, %.2f GB"
           % (out_dir, len(entries), total / 1e9, size / 1e9))
 

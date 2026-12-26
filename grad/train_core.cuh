@@ -2871,10 +2871,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   };
   int inBatch = 0;
   std::vector<double> stepTotals;   // (each step's training loss: a recipe's smoke may judge these - smokeOnTraining)
+  prof::Window trace;
   if (profileStep) prof::init();
   steps *= batch;   // (--steps counts optimiser steps; the loop below, examples)
   for (int step = 0; step < steps; ++step) {
-    if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::start(); }
+    if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); trace.start(); }
     stepIndex = opt.step * batch + inBatch;
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventRecord(e0, STREAM);
     const double us = std::uniform_real_distribution<double>(0, setCum.back())(rng);
@@ -2916,7 +2917,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
            L.distogram, L.plddt + L.pde + L.pae + L.resolved, confOn ? "" : " off",
            rec.logExtra(L).c_str(), norm,
            stepped ? (std::string("  lr ") + std::to_string(opt.lastLr).substr(0, 8)).c_str() : "", ms);
-    if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::stop(45); }
+    if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); trace.stop(45); }
     if (!savePath.empty() && saveEvery > 0 && stepped && opt.step % saveEvery == 0) {
       if (rank == 0) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
       saveOrder(savePath);

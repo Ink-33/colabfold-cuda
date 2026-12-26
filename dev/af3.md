@@ -7,6 +7,37 @@ since have been removed (the section says so where it was).
 
 ## From the guide
 
+### Chai-1 experimental macrocycle offsets (2026-12-12)
+
+Ported chai-lab's experimental `cyclic_chains` change (`a9d19e3`, with the argument and
+validation fixes `b60a5bd`/`f2d3218`). Its earlier automatic terminal bond and 4 Å contact restraint were reverted
+(`e5d3b18`, `1bee5c6`); the remaining test asserting those features is stale. This port therefore changes only
+RelativeSequenceSeparation, at both `chaiRelativeEncodingK` and `chaiStructurePairK`, in their vector and scalar
+paths. `chaiCyclicOffset` matches `delta - L * torch.round(delta.float() / L)` with integer ties-to-even rounding.
+The period is residues, not tokens: every atom token of a modified residue shares its chain's period. Other
+chains and cross-chain features keep their previous encoding.
+
+The featuriser accepts `--cyclic-chains=0,1` (polymer chain indices) or top-level `cyclicChains` (job chain IDs),
+and exports the optional `batch.features.cyclicPeriod` int32 vector. Linear inputs retain identical exported
+entries. Both CUDA sites read the current input's vector directly; no resident cache or global cyclic state is
+introduced. Standalone and served flag splitting both route the selector to the featuriser.
+
+CPU regressions, after `bash build.sh featurise`:
+
+```sh
+python3 cpp/featurise/chai_cyclic_test.py
+c++ -std=c++17 -O2 -ffp-contract=off cpp/featurise/chai_cyclic_test.cpp -o /tmp/chai_cyclic_test
+/tmp/chai_cyclic_test
+```
+
+These cover the source rounding rule and bins, linear controls, independent homomer copies, mixed complexes,
+atomized modifications, numbering, explicit contacts/bonds, and invalid selectors. A local GPU smoke test on an
+RTX 4060 ran five predictions of the synthetic peptide `GASGFTLPGY` with three trunk passes and 200 diffusion steps.
+The predicted terminal C-N distances were 1.29-1.35 Å; this checks closure for that input, not prediction accuracy
+against an experimental structure. ESM2 embeddings were computed separately using the native kernels and supplied
+through the existing precomputed-embedding input to fit the available memory. A matched linear control and the
+full AF3 gate remain separate validation steps. Shared C++ edits live inside the public `cpp/` submodule.
+
 The guide's own development detail, moved here as it stood; the user facts it carried are in the README.
 
 ### The port, as the guide introduced it
@@ -605,7 +636,9 @@ oracles) folds the other checkpoints the page offers, through the same dialect f
 | model | against its own af3-any-model oracles | 6MRR from its sequence | 5CAJ + its crystal |
 |---|---|---|---|
 | OpenBind-0 | trunk_out_pair 5.4e-7, PAE 4.2e-6 | 1.71 A | |
+| OpenFold3 | trunk_out_pair 6.5e-7, denoise 9.4e-6, PAE 2.7e-6 | 1.612 A (colabfold-jax 1.06-2.12 over 20 samples) | 0.580 A |
 | protenix2 | trunk_out_pair 1.0e-6, denoise 1.5e-6, PAE 2.4e-7 | 0.453 A | 0.136 A |
+| protenix1 | trunk_out_pair 8.5e-7, denoise 4.4e-6, PAE 1.3e-7 | 0.772 A | 0.508 A (seed 42: its N-terminal residue 7.4 A out; median 0.209 over 15 seeds) |
 | IntelliFold-2 (int5 bundle) | trunk_out_pair 4.5e-2 (the quantisation; z_after_msa 9.1e-3) | 1.551 A | 0.296 A |
 | RoseTTAFold3 (int5 bundle) | trunk_out_pair 4.85e-2 (WebGPU on the same bundle 4.90e-2) | 1.621 A, bonds 0.050 A | |
 | boltz2 | trunk_out_pair 4.5e-7, PAE 4.5e-7; denoise 2.5e-2 (see below) | 0.460 A (0.466 on its reference batch; WebGPU 0.507) | 0.347 A |
@@ -627,6 +660,27 @@ role-pair projections, one GEMM per matrix over the pairs sorted by it), the fou
 with the expander's bias on every single-attention head, the diffusion on the structural batch
 (the exporter writes it as `sbatch.*` and `af3` swaps it in for `batch.*` after the trunk), and
 its own confidence head, mapped back onto residues through the layout's gathers.
+
+OpenFold3 (`openfold3`, OpenFold3 preview-2, OpenFold3 0.4.5) is OpenBind-0's network with its own weights and three
+differences, all read off af3-any-model's model_config.py and model_registry.py by import: the token transformer
+normalises its pair conditioning per block (PER_BLOCK_PAIR_LAYER_NORM, folded into each block's projection as for
+OpenDDE), the MSA column attention's pair bias is transposed (TRANSPOSED_COLUMN_PAIR_BIAS), and its main MSA keeps
+repeated rows within the first 16,384 (`of3_main_msa_dedupe` False: 0.5.0, OpenBind-0, added the deduplication) - a
+colabfold-cpp variant of openbind0 (`variants.h`) with a `mainMsaKeepRepeats` row. Against colabfold-jax on its own
+batches: every featuriser field identical on 6MRR, 6MRR + GOL + SEP@3 and 5CAJ with its 7,907-row search (7,908 rows
+kept where OpenBind-0 keeps 7,842) but `ref_pos`, the random conformer draw; on 6MRR's batch target_feat 5.1e-8,
+z_init 5.7e-8, z_after_template 8.7e-8, z_after_msa 2.4e-7, trunk_out_pair 6.5e-7, single 4.6e-7, the denoiser's
+seams 2.4e-7 to 1.8e-5 (the step 9.4e-6), PAE 2.7e-6, PDE 2.4e-6 (pLDDT 6.3e-3 on the confidence dump's random
+inputs, ill-conditioned as for every model; OpenBind-0 reads 1.2e-4 there). 6MRR from its sequence folds to 1.18-1.97 A
+over five seeds (colabfold-jax 1.01-1.85 over 20 samples at the same three recycles); 5CAJ with its crystal as the
+template 0.25-0.58 A (colabfold-jax 0.27-0.60 over ten samples, the same 261 residues and the deposited chain as
+template). With that real template, and the native batch's conformers put into jax's batch, the seams read
+target_feat 3.3e-8, z_init 5.2e-8, z_after_template 1.1e-7 and z_after_msa 3.1e-7 (OpenBind-0 1.4e-7, AlphaFold 3
+1.9e-7 and Boltz-2 1.5e-7 at z_after_template). Two traps produced an earlier reading of a 3-10x fold gap and a
+3.7e-3 template seam: a jax harness that built its query from ATOM records alone, which drops 5CAJ's six
+selenomethionines (HETATM) and folds 255 residues where this port folds 261; and comparing each side with its own
+conformers, which OpenFold3, OpenBind-0 and Boltz-2 rotate and shift at random, so the batches differ from
+target_feat on (2.9e-2) before any template stage runs.
 
 boltz2's denoise reads 2.5e-2 because its token transformer amplifies its input ~2.2e4x: the seams
 before it are 1.2e-6 (`transformer.act`), and the transformer fed the oracle's own input reads
@@ -2253,7 +2307,7 @@ The README was rewritten as a user guide. These are the original passages it sho
 From the README's opening paragraph:
 
 `cf-af3` is a native CUDA AlphaFold 3 that also folds the models built on it: Boltz-2, Chai-1, Protenix-2,
-IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0 and Mol-1. It takes what AlphaFold 3 takes - an AF3 job JSON in either
+IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, OpenFold3 and Mol-1. It takes what AlphaFold 3 takes - an AF3 job JSON in either
 dialect, or sequences with alignments - including proteins, DNA, RNA, CCD and SMILES ligands, glycans, ions, modified
 residues and bases, covalent bonds, templates, several seeds and samples, and a job's own `userCCD`. With `--search` it
 fetches the alignments and templates itself. It writes what AlphaFold 3 writes: the structure (PDB or mmCIF), pLDDT,
@@ -2290,6 +2344,7 @@ From the README's Models (the table and the note under it; the AlphaFold 3 terms
 | `rosettafold3` | RoseTTAFold3 (diffusion sampler only) | 352 MB |
 | `opendde` | OpenDDE | 541 MB |
 | `openbind0` | OpenBind-0 | 351 MB |
+| `openfold3` | OpenFold3 preview-2 | 352 MB |
 | `mol1` | Mol-1 (Molence Bio) - Protenix-2's model at c_z 448 with a PairMixer stack and a 320-wide trunk | 503 MB |
 
 Every set of weights carries its authors' licence; check it before use beyond research.
@@ -2391,6 +2446,8 @@ changes nothing).
 - `--no-fp8` - on a card with FP8 tensor instructions (compute capability 8.9 on: an L4, an RTX, a Blackwell), the fast
   path without its FP8 GEMMs and attention. FP8 is an approximation; without it the fold is the one an A100 makes. A
   card without FP8 takes the flag and changes nothing.
+- `--fp8` - 8-bit forms where they are not the default: FP8 on Hopper; on an A100 the INT8 tensor cores, in the wide pair
+  tracks (256 channels and up: Chai-1, Protenix-2, OpenDDE, Mol-1, IntelliFold-2). Chai-1's denoiser stays 16-bit.
 
 #### GPUs and memory
 
@@ -2698,3 +2755,229 @@ On one resident server (`served_helico.py`: five jobs whose contact maps differ,
 is its cold fold to 0.000 A. 🔴 Its first run read 1-13 A on EVERY case, the first included, and was the test's fault:
 `--seed` went to the fold and not to the featuriser. A warm fold that differs from its cold one on job #1 is a
 configuration difference, not carried state.
+
+## Protenix-v1 (2026-12-24)
+
+`--model=protenix1` is Protenix v1.0.0's checkpoint (ByteDance, Apache-2.0), af3-any-model's
+`protenix/protenix1.int8.bin.zst` at `0c7d5e70` (DN rows, a 449-wide target_feat). In colabfold-jax it differs from
+protenix2 only in widths (`PROTENIX1_SETTINGS`): stock AlphaFold 3's pair (128 channels, triangle heads 4, the
+diffusion's pair 128), and a template stack whose triangle multiplication is 128 wide on its 64-channel pair, its
+attention four heads of 32. Every convention tuple in model_config names both, and every `_FEATURISE` entry is shared
+through PROTENIX_FAMILY except `native_rng` (torch's dropout replay, a draw and not a feature). So it is a cpp
+VARIANT of protenix2 with no overrides (variants.h); every width is read off the blob, and the H != C template
+triangle is Helico's unfused form. No kernel changed.
+
+Featuriser, against colabfold-jax's own batch (`dump_af3_batch.py`): 6MRR and 6MRR + GOL + SEP@3 (83 tokens) exact in
+every compared field, token bonds 14 = 14; `ref_pos` the usual conformer floor, identical to protenix2's. cpp's
+`--family=protenix1` and `--family=protenix2` inputs are byte-identical on both jobs.
+
+Stages, `--f32` on the float32 blob, 6MRR on the reference's own batch (its `ref_pos` swapped in), against
+colabfold-jax's dumps (trunk taps one pass, the sigma-16 and the real-structure sigma-2 denoiser, the confidence head):
+target_feat 9.5e-8, z_init 8.0e-8, z_after_template 9.0e-8, z_after_msa 2.2e-7, trunk_out_pair 8.5e-7, single 6.3e-7;
+denoise 4.4e-6 (its seams 8.1e-8 to 4.6e-6), real denoise 9.8e-7; confidence pLDDT 1.6e-7, PAE 1.3e-7, PDE 2.9e-7.
+
+Folds, the gate's settings (4 passes, one sample, 200 steps), int8 here and float32 in colabfold-jax, 15 seeds each, CA
+RMSD to the crystal:
+
+| | cf-af3 | colabfold-jax |
+|---|---|---|
+| 6MRR from its sequence | median 1.659, 0.632-2.106 (2 of 15 in the 0.6 A mode) | median 1.592, 0.612-1.747 (3 of 15) |
+| 5CAJ + its crystal | median 0.209, 0.151-0.344 | median 0.224, 0.136-0.449 |
+
+colabfold-jax's protenix template prefilter drops a self-template (a > 95% substring of the query); its runs here turn
+the prefilter off, as cf-af3 has none. The same input as a job with the mmCIF inline folds to the same structures as
+`--template=<pdb>:A`. The float32 blob moves cf-af3 by 0.00-0.07 A on these seeds; the two tails above 1.9 A on 6MRR
+hold under `--f32` (1.871, 2.056), so they are sampling, not precision.
+
+## HelixFold3: the featuriser, held to colabfold-jax; the network not yet ported (2026-12-24)
+## HelixFold3: featuriser and network, held to colabfold-jax (2026-12-24)
+
+HelixFold3 (Baidu PaddleHelix, the 2025-07-14 weights: af3-any-model `helixfold3/helixfold3.int8.bin.zst`, 357 MB,
+sha256 9e0dd81a...d67d) is **non-commercial**: its code and weights are licensed for non-commercial use only, under
+Attribution-NonCommercial-ShareAlike terms that also forbid incorporating it into unauthorised automated systems
+(screening or design workflows). cpp's fetch.h carries the blob and says so on fetching it.
+
+**The featuriser** is a variant of AlphaFold 3's column (cpp/featurise/variants.h `helixfold3`), the knobs of
+colabfold-jax's `model_registry.py` `_FEATURISE['helixfold3']`:
+
+| colabfold-jax knob | here |
+|---|---|
+| `helixfold3_conformers` (PaddleHelix's CCD frames, read as-is) | `helixfold3Conformers` (helixfold3_conformers.inc, generated from `alphafold3/constants/helixfold3_conformers.py`), `translateConformers: false` |
+| `drop_inner_terminal_atoms='keep_all'` (OXT on every amino acid, OP3 on every nucleotide) | `dropTerminalAtoms: "s:all"` (terminalAtoms 4) |
+| `padded_keys` | `paddedAtomKeys`, `maskPaddedKeys` |
+| `dedupe_self_msa='query'` (`_dedupe_query_row`) | `dedupeSelfMsa`, and the second row dropped when it is the query again (featurise.h, `hf3Features`) |
+| `dedupe_unpaired_msa` (each protein chain's unpaired rows, insertions ignored) | `dedupeUnpairedMsa` (msa.h) |
+| `hf3_features` + `_hf3_profile` (atom tokens' names blank; a ligand's query row UNK; a DNA query row its restype; the profile over the merged MSA's live rows, DNA and ligand the gap) | `hf3Features`, `ligandMsaUnk` |
+| `empty_template_gap='no_msa'`, slots `'atoms'` | `hf3EmptyTemplates` (af3_export.h: GAP slots with no alignment and no template, else AF3's zero slots with every non-protein token GAP) |
+| `keep_ligand_leaving_atoms`, `atomize_mse`, `ccd_unk` | `keepLigandLeavingAtoms`, `mseResidue: "s:atomised"`, `ccdUnknownResidue` |
+
+**Parity** (`dev/tools/af3/batch_parity.py`, against LocalFold's `js/tools/oracle/dump_af3_batch.py helixfold3` on
+colabfold-jax e8f9a43; every field below compared exactly, the atom gathers by the dense slot each live query and key
+maps to):
+
+| case | result |
+|---|---|
+| 6MRR from its sequence (68 tokens) | every field identical, ref_pos included |
+| 5CAJ chain A with `fixtures/5caj-a.a3m` (261 tokens, `--has-msa`) | every field identical: 7,841 MSA rows, profile, deletion mean |
+| a 16-nt DNA chain | every field identical |
+| 6MRR + GOL (74 tokens) | identical but the glycerol's 18 ref_pos values: the same conformer (every intra-token distance 0 A apart) in another pose - AlphaFold 3's own ligand conformer, which this featuriser does not reproduce for `alphafold3` either |
+
+| 5CAJ chain A, its crystal as a template (`--template=fixtures/5caj-crystal.pdb:A`) | every field identical, template_aatype, atom positions and masks included |
+
+**Templates.** HelixFold3 runs AF2's template pipeline, whose prefilter DROPS a hit that is a near-duplicate of the query
+- a self-template - unless the template is a `coordinate_target`. A native `--template` (an uploaded structure) is that:
+it bypasses the policy, so the jax batch for the template case is dumped with `coordinateTarget: true`. Its 108 channels
+(templates.h `hf3Rows`, from `HelixFold3TemplateEmbedding._features`): the 39-bin CB distogram (strict bounds, not masked
+by the CB mask), the frame mask, the unit vector in the residue's backbone frame, the CB mask, then the restype one-hots
+varying j and i; an unknown residue is ALA for the geometry. 🔴 **THE ONE MISMATCH WAS THE ORACLE'S, NOT THE PORT'S**:
+z_after_template read 3.4e-3 until the jax batch was built from the PDB with its alternate locations kept - the dumper
+had run gemmi's `remove_alternative_conformations` (which keeps the first altloc) where the featuriser and AF3's parser
+take the highest occupancy, and residues 166 and 247 sat 0.07 A apart. 228 dgram entries and 4,555 unit vectors moved;
+with the altlocs kept every column is exact (largest difference 1.2e-7) and the seam reads 7.7e-7.
+
+**Still refused by name** (af3_export.h): a modified residue or base (its kept leaving atoms, `modified_restype='hf3'`),
+an `X` (the CCD UNK), a SMILES ligand (`shared_smiles_ligand_names`), a free standard residue as a ligand
+(`free_residue_one_token`), and chains out of `hf3_chain_order` (protein, RNA, DNA; identical protein/RNA chains together).
+
+**The network** (`cf-af3 --model=helixfold3`; the weight walk is af3_weights.h's, the `helixfold3` dialect columns in
+variants.h). Beyond AlphaFold 3's: the triangle multiplications', triangle attentions' and outer product mean's biases;
+MSA attention value width 32; the outer residuals of the MSA and template stacks; `RELPOS_SAME_RESIDUE_INDEX`
+(trunk.cuh `relposSameResidue`); the transposed column pair bias; `BF16_TRI_ATT_PAIR_BIAS` (pairtrack.cuh
+`bf16TriAttBias`: the triangle attention's pair bias rounded to bfloat16, as HelixFold3's Paddle code does); the 449-wide
+target_feat and the DN-class MSA row; the distogram bias; the template stack's multichain mask; in the diffusion module
+affine LayerNorms, the projected relative position (139x128), per-axis inverse squared distances, the trained Fourier
+embedding, the padded 833-wide single conditioning, `SEQ_INDEX_ROPE` in the diffusion transformer (diffusion.cuh
+`ropeQkK`, token RoPE by residue index) and slot RoPE in its atom attention (atom.cuh `ropeTheta`/`ropePair`), and the
+sampler's gamma token cutoff (1400); and the confidence head `_helixfold3_embed` (confidence.cuh `hf3ConfidenceEmbed`,
+`hf3ConfidencePlddt`): the sampled atoms centred, randomly rotated and translated (`HF3_CONF_AUGMENT` pins it for the
+oracle; a fold draws it from the sample's seed), masked and /16, re-encoded by a 3-block atom encoder (4x32 heads) with
+the token centre atom CA or C1', the concatenation normed and projected into the pair with biases and a 45-bin
+distogram; per-atom pLDDT from a decoder over the encoder's skips (50 bins); biased PAE and PDE heads with
+`max_error_bin` **32** (`confidence.maxErrorBin`; AlphaFold 3's is 31, and the 31 read PAE 3.1e-2 against the oracle);
+pTM and ipTM weighted by BOTH tokens' frame masks, ipTM 0 without an interface; and scores.cuh's ranking
+0.8 ipTM + 0.2 pTM - has_clash (the chain-pair clash test, a clash costing 1, no disorder term). The written structure
+keeps an OXT only at a chain's last residue and an OP3 only at its first (pdb.h `hf3WrittenAtoms` over the template.pdb,
+`helixfold3_written_atoms`). `--defaults`: 10 passes (config num_recycle 9), 5 samples, 200 steps; 4,096 MSA rows.
+
+**Parity** (`cf-af3 <dir> --exact` on the oracle entries injected from colabfold-jax e8f9a43's dumps, float32, relRMS):
+
+| seam | 6MRR from sequence | 5CAJ self-template |
+|---|---:|---:|
+| target_feat | 1.27e-7 | 1.16e-7 |
+| z_after_prev | 6.7e-8 | 7.0e-8 |
+| z_init | 6.0e-8 | 6.3e-8 |
+| z_after_template | 7.6e-8 (empty slots) | 7.7e-7 |
+| z_after_msa | 1.09e-5 | |
+| trunk_in_single | 1.5e-7 | |
+| trunk_out_pair | 1.37e-3 | |
+| trunk_out_single | 4.74e-5 | |
+| one denoise step (sigma 16) | 8.11e-6 | |
+| confidence pLDDT | 9.9e-7 (1.6e-6 over real atoms) | |
+| confidence PAE / PDE | 4.1e-4 / 5.1e-4 | |
+
+The trunk pair's 1.4e-3 is the order of the bfloat16 rounding of the triangle attention's bias (a value on a rounding
+boundary falls the other way under another summation order); this is not proven bit by bit. The PAE and PDE inherit it.
+
+**The default path's atom attention read a scrambled pair bias, until 2026-12-25.** On the half-precision path every
+atom-attention stack packs its pair logits into the tensor-core kernel's fragment layout (atom.cuh
+`packAtomPairLogitsMMA`), and HelixFold3's slot-rotated stacks then take the plain kernel (`atomAttentionMMA` reads no
+RoPE), which reads them unpacked. So every fold without `--exact` paired each atom with another atom's bias. A
+denoise step read 7.7e-2 against the oracle where `--exact` read 8.1e-6, and the folds' bond lengths were five times
+off: on 6MRR mainchain 0.15-0.20, side chain 0.25-0.35 and peptide 0.16-0.23 Å rms, against 0.031 / 0.050 / 0.015 for
+colabfold-jax. A slot-rotated stack now skips the packing. One denoise step on the default path reads 4.3e-3 (bf16
+pair, half atoms; `--exact` 8.1e-6), and the bonds are jax's: 6MRR 0.035 / 0.055 / 0.010.
+
+**End to end**, CA RMSD to the crystal, one sample a seed, seeds 1-5 (default path after the fix):
+
+| | colabfold-jax | `cf-af3 --model=helixfold3 --defaults --samples=1` | the same, `--exact` |
+|---|---|---|---|
+| 6MRR from sequence | 2.561 / 2.289 / 2.640 / 1.856 / 1.843 Å, pLDDT 68.4-70.2, pTM 0.71-0.74 | 1.857 / 2.265 / 1.919 / 2.400 / 2.007 Å, pLDDT 68.8-69.8, pTM 0.71-0.73 | |
+| 5CAJ self-template | 0.140 / 0.194 / 0.158 / 0.198 / 0.184 Å, pLDDT 97.7, pTM 0.99 | 0.243 / 0.177 / 0.207 / 0.257 / 0.219 Å, pLDDT 97.7, pTM 0.990 | 0.243 / 0.176 / 0.206 / 0.257 / 0.219 Å |
+
+**Complexes, nucleic acids and ligands** (2026-12-25). Jobs: 1BRS A:D (barnase-barstar), from sequence and with
+each chain's crystal as its template; AF3's U1A example (protein + 21-nt RNA, 122 tokens); AF3's tetR dimer on DNA
+(476 tokens); 6MRR + GOL; AF3's 12-mer DNA duplex; and the U1A RNA alone. All runs are single sequence. Every batch
+field is identical to colabfold-jax's, except the GOL conformer's pose, which is a different pose of the same
+conformer: 18 values of `ref_pos`, patched to jax's for the seam check only.
+
+| seam (`--exact`, relRMS) | 1BRS | 1BRS self-template | U1A + RNA | tetR + DNA | 6MRR + GOL |
+|---|---:|---:|---:|---:|---:|
+| target_feat | 1.1e-7 | 1.1e-7 | 1.6e-7 | 1.3e-7 | 1.5e-7 |
+| z_init | 6.2e-8 | 6.2e-8 | 6.5e-8 | 6.5e-8 | 6.2e-8 |
+| z_after_template | 7.1e-8 | 7.9e-7 | 8.3e-8 | 7.4e-8 | 7.7e-8 |
+| z_after_msa | 1.2e-5 | 1.3e-5 | 7.5e-7 | 9.3e-6 | 3.9e-7 |
+| trunk_in_single | 7.9e-8 | 7.9e-8 | 8.1e-8 | 1.5e-7 | 8.2e-8 |
+| trunk_out_single | 2.6e-5 | 1.1e-5 | 6.9e-6 | 2.4e-5 | 2.0e-5 |
+| confidence pLDDT / PAE / PDE | 3.4e-7 / 2.5e-4 / 3.9e-4 | | 1.2e-6 / 4.3e-4 / 4.9e-4 | 7.3e-5 / 1.8e-4 / 2.1e-4 | 3.1e-7 / 9.8e-5 / 1.3e-4 |
+| pTM, ours / jax | 0.841521 / 0.841526 | | 0.784299 / 0.784323 | 0.887248 / 0.887249 | 0.822529 / 0.822536 |
+| ipTM, ours / jax | 0.844288 / 0.844292 | | 0.762418 / 0.762442 | 0.888848 / 0.888835 | 0.828295 / 0.828294 |
+
+The confidence pTM and ipTM come from `dump_hf3_confidence.py`'s frame-weighted scores, run on its random inputs; `cf-af3
+<dir>` prints both beside the oracle's. The ranking printed is 0.8 ipTM + 0.2 pTM. No input here has a clash: has_clash
+is 0 for jax and for us. The chain-pair clash itself (shared with the Protenix family) was not exercised.
+
+End to end, default path, seeds 1-5, one sample each:
+
+| | colabfold-jax | `cf-af3 --model=helixfold3 --defaults` |
+|---|---|---|
+| 1BRS from sequence: CA RMSD, fnat | 18.0-23.6 Å, fnat 0, pLDDT 31.9-34.1, ipTM 0.03-0.04 | 16.0-21.0 Å, fnat 0-0.055, pLDDT 30.4-31.5, ipTM 0.03-0.05 |
+| 1BRS self-template | 0.483 / 0.534 / 0.436 / 0.500 / 0.477 Å, fnat 0.98 / 0.98 / 0.95 / 0.96 / 0.96, pLDDT 92.9-93.1, ipTM 0.95 | 0.179 / 0.225 / 0.452 / 0.511 / 0.535 Å, fnat 0.96 / 0.93 / 0.96 / 0.96 / 0.91, pLDDT 92.3-92.7, ipTM 0.949-0.952 |
+| 6MRR + GOL | 2.68 / 2.16 / 2.50 / 1.86 / 2.09 Å, pLDDT 62.0-63.0, GOL bond rms 0.026-0.040 Å | 2.67 / 2.33 / 1.59 / 2.41 / 2.20 Å, pLDDT 59.5-61.3, GOL bond rms 0.021-0.030 Å |
+| U1A + RNA | pLDDT 47.9-56.2, pTM 0.36-0.55, nucleic bonds 0.038-0.041 Å; pairwise CA/C4' 9.8 Å (1.8-15.8) | pLDDT 45.6-54.9, pTM 0.37-0.54, nucleic 0.038-0.039; 13.5 (4.4-16.8) within ours, 11.9 (1.9-17.4) against jax |
+| tetR + DNA | pLDDT 32.2-33.7, pTM 0.27-0.28, nucleic 0.041-0.043; pairwise 15.4 (11.3-23.0) | pLDDT 31.0-34.0, pTM 0.23-0.29, nucleic 0.040-0.042; 23.7 (14.4-31.8) within, 21.6 (5.3-35.7) against jax |
+| DNA duplex | pLDDT 55.0-56.4, pTM 0.18-0.22, nucleic 0.043-0.047, Watson-Crick C1'-C1' median 10.4-10.7 Å; pairwise 2.3 (0.5-4.9) | pLDDT 50.1-55.3, pTM 0.19-0.21, nucleic 0.044-0.052, C1'-C1' 10.5-11.9 Å; 4.3 (2.1-7.0) within, 4.5 (0.5-7.9) against jax |
+| RNA hairpin | pLDDT 40.6-42.6, pTM 0.21-0.22, nucleic 0.040-0.055; pairwise 2.3 (0.6-4.5) | pLDDT 40.9-42.9, pTM 0.20-0.22, nucleic 0.038-0.047; 1.3 (0.7-2.2) within, 1.6 (0.5-4.5) against jax |
+
+These single-sequence nucleic folds are not determined, as their pLDDT says, so the spread is the comparison. Our seeds
+overlap jax's on every input. The duplex and tetR folds spread wider within our five seeds than within jax's, but
+`--exact` gives the same spread (duplex 4.2 within, 4.5 against jax; it is the same fold as the default path to 0.1 Å),
+and the seams of those inputs are at 1e-5. So the width is the sampler's own draws, not a defect in the port. fnat
+(`fnat` = the native interface's residue contacts under 5 Å kept, heavy atoms) sits beside RMSD for 1BRS.
+
+Gate cases (af3/gate.py, 4 passes, one sample; recorded after the fix, which moved the first two):
+`helixfold3-6mrr` 1.440 Å, pLDDT 72.11, pTM 0.7520; `helixfold3-5caj-template` 0.237 Å (was 0.427), pLDDT 97.54, pTM
+0.9897; `helixfold3-1brs-template` 0.284 Å, pLDDT 92.71, pTM 0.9529; `helixfold3-6mrr-gol` 2.056 Å, GOL bond rms 0.022
+Å; `helixfold3-dna-duplex` nucleic 0.044 Å, pLDDT 55.76; `helixfold3-u1a-rna` nucleic 0.039 Å, pLDDT 54.23.
+
+Not verified: an input that clashes (the chain-pair has_clash and its ranking penalty), and the gamma cutoff, which only
+acts past 1,400 tokens.
+
+## Nucleo: Protenix v1 retrained for RNA (2026-12-16)
+
+`--model=nucleo1` is `nucleo_post_casp` v1.0.3 (Apache-2.0): Protenix v1.0.0's network at Protenix-2's widths, so a
+column on protenix2 (`cpp/featurise/variants.h`) and no new kernel. What differs, each read from its package:
+
+- **z_init from s_init** (`pairInitFromSingle`, as OpenDDE), **no MC dropout** on the recycled pair, and **every
+  polymer chain its own entity** (`entityKey chain`: a homodimer's copies are entities 0 and 1).
+- **Its MSA** (`familyMsa nucleo`, `protenix_pool.h`): Protenix's, but an RNA chain's alignment alone is read, and a
+  protein's paired rows go after its unpaired ones, only where nothing is paired across chains.
+- **N and DN are represented by C1'** (`nucleicUnknownRepC1`), and the summary adds **`ptm_rna`** (`rnaPtm`): the pTM
+  over the RNA tokens at US-align's RNA d0 (`ptm.h d0Rna`), one more `tmChainK` launch in the confidence head. A fold
+  split over several cards (`--gpus`) does not report it.
+- **The unconditioned model only.** Its RnaTemplateEmbedder returns zero with no template (`empty_returns_zero`) and
+  its ContactMapModule and ChemicalMappingHead are skipped with no map, so the blob carries none of them, no template
+  slot is built (`noTemplateEmbedder`: `template.passes 0`) and a template is refused. Conditioning (RNA templates,
+  contact and chemical maps) is a featuriser, three modules and an oracle of its own: not here.
+
+The blob is not published: converted from the checkpoint with the converter of LocalFold's JavaScript port (loaded
+`weights_only`, refusing a config without `empty_returns_zero` and any tensor it cannot place). Of 4,712 tensors
+(399.7 M values) 4,083 are read (368.1 M, 361 records) and 629 skipped by name (31.6 M: the three conditioning modules,
+the atom-template inputs and the distogram's bin edges), none unaccounted; float32 only, 1,013,276,471 bytes.
+
+Against Nucleo in PyTorch float32 on a GB10 (sm_121, CUDA 13.0), four cases - a 32-nt hairpin, the same with a 7-row
+alignment, an RNA homodimer with two Mg, a protein with an RNA - `--exact`, one pass, on the oracle's own noise: every
+trunk seam 6e-8 to 6e-7, the denoiser 2-5e-6, PAE / PDE 3-7e-7, pLDDT over real atoms 1-2e-7, and pTM, ipTM and
+ptm_rna the oracle's to six decimals. The trunk after 10 passes: single 1.5e-7, pair 5-6e-7. (The two cases with an
+alignment are compared on all rows in order: Protenix's draw of a random count of rows each pass is seeded by torch.)
+The default path (f16, the pair in bf16) reads the 10-pass pair 9-11e-2 off and folds the same structures:
+
+| 10 passes, 200 steps, 3 seeds | C1'/CA RMSD to PyTorch's (PyTorch seed to seed) | all-atom lDDT | ptm_rna (PyTorch) | stem pairs | ms (`--exact`; PyTorch) |
+|---|---:|---:|---:|---:|---:|
+| hairpin | 1.55 (1.78) | 0.944 (0.942) | 0.55-0.57 (0.56-0.59) | 14/14 | 679 (1480; 4325) |
+| hairpin, alignment | 1.14 (0.86) | 0.971 (0.988) | 0.54-0.57 (0.56-0.57) | 14/14 | 706 (1488; 4326) |
+| homodimer, Mg | 0.48 (0.51) | 0.977 (0.977) | 0.65 (0.66) | | 698 (1439; ~4300) |
+| protein with RNA | 9.02 (10.38) | 0.683 (0.694) | 0.50-0.53 (0.49-0.51) | | 685 (1504; ~4300) |
+
+(The noise is each side's own, so a fold is held to the other's spread, not to its atoms; the protein-RNA case is a
+low-confidence one, pLDDT 63, on both.) On one resident server, hairpin, homodimer, hairpin again at one seed: each
+its cold fold byte for byte. `cpp/featurise/nucleo1_test.py` holds the featuriser's five differences without weights.

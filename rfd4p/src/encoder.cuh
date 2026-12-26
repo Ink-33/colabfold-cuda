@@ -20,9 +20,12 @@
 namespace rfd4p {
 
 struct EncDims {
-  int n = 0, D = 0, C = 0, H = 0, nlayers = 0;
-  int latent = 32, fdim = 0, ttDim = 32, chargeDim = 16;
-  int dimHead() const { return D / H; }
+  int n = 0, D = 0, P = 0, C = 0, H = 0, nlayers = 0;
+  int latent = 32, fdim = 0, ttDim = 32, elDim = 0, chargeDim = 16, nTokenTypes = 7;
+  int pairF = 0, TRI = 0, triMultGate = 0, pairWrite = 1;
+  bool useAttnPairBias = false, useTriMult = true, hasCondFeats = false;
+  int normType = 1;  // 0: rmsnorm, 1: layernorm
+  int dimHead() const { return H > 0 ? D / H : 0; }
 };
 
 /**
@@ -38,7 +41,8 @@ __global__ void encoderFeatsK(const float* __restrict__ coorsNm, const float* __
                               const int* __restrict__ element, const int* __restrict__ charge,
                               const float* __restrict__ pad, const float* __restrict__ ttEmb,
                               const float* __restrict__ elEmb, const float* __restrict__ chEmb,
-                              float* __restrict__ feats, int n, int fdim, int ttDim, int chargeDim,
+                              float* __restrict__ feats, int n, int fdim, int ttDim, int elDim,
+                              int chargeDim, int nTokenTypes, int nElements, int nCharges,
                               int offAbs, int offRel, int offChain, int offBonds, int offElCh) {
   const int i = blockIdx.x;
   if (i >= n) return;
@@ -47,7 +51,7 @@ __global__ void encoderFeatsK(const float* __restrict__ coorsNm, const float* __
   __syncthreads();
   if (pad[i] == 0.f) return;
 
-  const int slotDim = 8 + chargeDim;
+  const int slotDim = elDim + chargeDim;
   // The CA is subtracted only where it is present, which is what makes the relative block zero
   // rather than a position measured from the origin on a token with no backbone.
   const bool caLive = atomMask[(size_t)i * 37 + 1] != 0.f;
@@ -55,19 +59,22 @@ __global__ void encoderFeatsK(const float* __restrict__ coorsNm, const float* __
   const float ca1 = caLive ? coorsNm[((size_t)i * 37 + 1) * 3 + 1] : 0.f;
   const float ca2 = caLive ? coorsNm[((size_t)i * 37 + 1) * 3 + 2] : 0.f;
 
-  for (int c = threadIdx.x; c < ttDim; c += blockDim.x) {
-    row[c] = ttEmb[(size_t)tokenType[i] * ttDim + c];
+  const int tt = tokenType[i];
+  if (tt >= 0 && tt < nTokenTypes) {
+    for (int c = threadIdx.x; c < ttDim && c < fdim; c += blockDim.x) {
+      row[c] = ttEmb[(size_t)tt * ttDim + c];
+    }
   }
-  if (threadIdx.x == 0 && offChain >= 0) row[offChain] = chainIid[i];
+  if (threadIdx.x == 0 && offChain >= 0 && offChain < fdim) row[offChain] = chainIid[i];
 
   for (int a = threadIdx.x; a < 37; a += blockDim.x) {
     const size_t slot = (size_t)i * 37 + a;
     const bool live = atomMask[slot] != 0.f;
-    if (offAbs >= 0) {
+    if (offAbs >= 0 && offAbs + 148 <= fdim) {
       if (live) for (int k = 0; k < 3; ++k) row[offAbs + a * 3 + k] = coorsNm[slot * 3 + k];
       row[offAbs + 111 + a] = live ? 1.f : 0.f;
     }
-    if (offRel >= 0) {
+    if (offRel >= 0 && offRel + 148 <= fdim) {
       if (live) {
         row[offRel + a * 3] = coorsNm[slot * 3] - ca0;
         row[offRel + a * 3 + 1] = coorsNm[slot * 3 + 1] - ca1;
@@ -76,14 +83,19 @@ __global__ void encoderFeatsK(const float* __restrict__ coorsNm, const float* __
       row[offRel + 111 + a] = live ? 1.f : 0.f;
     }
     if (!live) continue;
-    if (offBonds >= 0) {
+    if (offBonds >= 0 && offBonds + 370 <= fdim) {
       for (int k = 0; k < 10; ++k) row[offBonds + a * 10 + k] = bondCounts[slot * 10 + k];
     }
-    if (offElCh >= 0) {
-      const int ch = min(10, max(0, charge[slot] + 4));
+    if (offElCh >= 0 && offElCh + 37 * slotDim <= fdim) {
+      const int ch = min(nCharges - 1, max(0, charge[slot] + 4));
+      const int el = element[slot];
       float* dst = row + offElCh + a * slotDim;
-      for (int k = 0; k < 8; ++k) dst[k] = elEmb[(size_t)element[slot] * 8 + k];
-      for (int k = 0; k < chargeDim; ++k) dst[8 + k] = chEmb[(size_t)ch * chargeDim + k];
+      if (el >= 0 && el < nElements) {
+        for (int k = 0; k < elDim; ++k) dst[k] = elEmb[(size_t)el * elDim + k];
+      }
+      if (ch >= 0 && ch < nCharges) {
+        for (int k = 0; k < chargeDim; ++k) dst[elDim + k] = chEmb[(size_t)ch * chargeDim + k];
+      }
     }
   }
 }
@@ -118,7 +130,9 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
                    const int* element, const int* charge, const float* pad, const float* attnMask,
                    const float* emit, const float* eps, float* mean, float* logScale, float* z,
                    const int* offsets,
-                   const std::function<void(const char*, const float*, size_t)>& tap = nullptr) {
+                   const std::function<void(const char*, const float*, size_t)>& tap = nullptr,
+                   const float* pairFeats = nullptr, const float* pairMask = nullptr,
+                   size_t pairFeatsLen = 0) {
   const bool wasTf32 = F32_TF32;
   F32_TF32 = false;
   CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
@@ -136,23 +150,82 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
   const int D = d.D, C = d.C;
   auto emitTap = [&](const char* name, const float* p, size_t count) { if (tap) tap(name, p, count); };
 
-  float* cond = aeConditioning(root, d.nlayers, C, D, "enc");
+  DecDims ld;
+  ld.n = d.n; ld.D = d.D; ld.P = d.P; ld.C = d.C; ld.H = d.H; ld.nlayers = d.nlayers;
+  ld.pairF = d.pairF; ld.TRI = d.TRI; ld.triMultGate = d.triMultGate; ld.pairWrite = d.pairWrite;
+  ld.useAttnPairBias = d.useAttnPairBias; ld.useTriMult = d.useTriMult;
+  ld.hasCondFeats = d.hasCondFeats; ld.normType = d.normType;
+  float* zPair = prepareAePair(root, ld, pairFeats, pairFeatsLen, pairMask, "enc");
+  float* cond = aeConditioning(root, d.nlayers, C, D, "enc", d.normType);
   auto condAt = [&](int layer, int slot) { return cond + ((size_t)layer * 6 + slot) * D; };
+
+  const std::string ttName = ewn("init_repr_factory.feat_creators." + std::to_string(offsets[5]) + ".embedding.weight");
+  const std::string elName = ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) + ".element_embedding.weight");
+  const std::string chName = ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) + ".charge_embedding.weight");
+  const int nTokenTypes = d.ttDim > 0 ? (int)(lenW(ttName) / (size_t)d.ttDim) : d.nTokenTypes;
+  // Bound the element+charge block by any active feature block at or after its start offset so
+  // equal or overlapping offsets fail fast instead of silently clobbering another block.
+  int endElCh = d.fdim;
+  if (offsets[4] >= 0) {
+    for (int k = 0; k < 4; ++k) {
+      if (offsets[k] >= offsets[4]) endElCh = std::min(endElCh, offsets[k]);
+    }
+  }
+  int elDim = d.elDim;
+  if (elDim <= 0) {
+    if (M.has("meta/elDim") && M.meta("meta/elDim") > 0) {
+      elDim = (int)M.meta("meta/elDim");
+    } else if (M.has("meta/encNElements") && M.meta("meta/encNElements") > 0) {
+      elDim = (int)(lenW(elName) / (size_t)M.meta("meta/encNElements"));
+    } else if (offsets[4] >= 0 && endElCh > offsets[4] && (endElCh - offsets[4]) % 37 == 0) {
+      const int rem = (endElCh - offsets[4]) / 37 - d.chargeDim;
+      if (rem > 0 && lenW(elName) % (size_t)rem == 0) elDim = rem;
+    }
+    if (elDim <= 0) elDim = 8;
+  }
+  if (offsets[4] >= 0) {
+    if (elDim <= 0 || lenW(elName) % (size_t)elDim != 0) {
+      fprintf(stderr, "rfd4p: encoder element_embedding length %zu not divisible by elDim=%d\n",
+              lenW(elName), elDim);
+      lfExit(1);
+    }
+    const int elChEnd = offsets[4] + 37 * (elDim + d.chargeDim);
+    if (elChEnd > endElCh) {
+      fprintf(stderr, "rfd4p: encoder element+charge block [%d, %d) overlaps next feature block at %d\n",
+              offsets[4], elChEnd, endElCh);
+      lfExit(1);
+    }
+    if (d.ttDim > 0 && offsets[4] < d.ttDim) {
+      fprintf(stderr, "rfd4p: encoder element+charge block [%d, %d) overlaps token_type block [0, %d)\n",
+              offsets[4], elChEnd, d.ttDim);
+      lfExit(1);
+    }
+    const int blockWidths[4] = {148, 148, 1, 370};
+    for (int k = 0; k < 4; ++k) {
+      if (offsets[k] < 0) continue;
+      const int bStart = offsets[k];
+      const int bEnd = bStart + blockWidths[k];
+      if (bStart < elChEnd && offsets[4] < bEnd) {
+        fprintf(stderr, "rfd4p: encoder element+charge block [%d, %d) overlaps feature block [%d, %d)\n",
+                offsets[4], elChEnd, bStart, bEnd);
+        lfExit(1);
+      }
+    }
+  }
+  const int nElements = elDim > 0 ? (int)(lenW(elName) / (size_t)elDim) : 0;
+  const int nCharges = d.chargeDim > 0 ? (int)(lenW(chName) / (size_t)d.chargeDim) : 11;
 
   float* feats = scratch<float>("rfd4p.enc.feats", n * (size_t)d.fdim);
   encoderFeatsK<<<(unsigned)n, 256, 0, STREAM>>>(
       coorsNm, atomMask, tokenType, chainIid, bondCounts, element, charge, pad,
-      W(ewn("init_repr_factory.feat_creators." + std::to_string(offsets[5]) + ".embedding.weight")),
-      W(ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) +
-            ".element_embedding.weight")),
-      W(ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) +
-            ".charge_embedding.weight")),
-      feats, d.n, d.fdim, d.ttDim, d.chargeDim, offsets[0], offsets[1], offsets[2], offsets[3],
-      offsets[4]);
+      W(ttName), W(elName), W(chName),
+      feats, d.n, d.fdim, d.ttDim, elDim, d.chargeDim, nTokenTypes, nElements, nCharges,
+      offsets[0], offsets[1], offsets[2], offsets[3], offsets[4]);
   emitTap("e/feats", feats, n * (size_t)d.fdim);
 
   float* s = scratch<float>("rfd4p.enc.s", n * D);
   linear<float, float>(feats, s, n, d.fdim, D, ewn("init_repr_factory.linear_out.weight"), true);
+  addOptBias(s, ewn("init_repr_factory.linear_out.bias"), n, D);
   maskRowsK<<<blocks(n * D), 256, 0, STREAM>>>(s, attnMask, n, D);
   emitTap("e/sInit", s, n * D);
 
@@ -161,21 +234,26 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
   float* zeroBias = scratch<float>("rfd4p.enc.bias", biasFloats);
   CK(cudaMemsetAsync(zeroBias, 0, biasFloats * sizeof(float), STREAM));
 
-  DecDims ld;
-  ld.n = d.n; ld.D = d.D; ld.C = d.C; ld.H = d.H; ld.nlayers = d.nlayers;
+  Dims puDims = zPair ? aePairUpdateDims(root, ld) : Dims{};
   for (int i = 0; i < d.nlayers; ++i) {
     aeLayer(root, s, condAt(i, 0), condAt(i, 1), condAt(i, 2), condAt(i, 3), condAt(i, 4),
             condAt(i, 5), attnMask, zeroBias, stride, ld,
-            "transformer_layers." + std::to_string(i));
+            "transformer_layers." + std::to_string(i), nullptr, zPair, pairMask);
+    if (zPair && hasW(ewn("pair_update_layers." + std::to_string(i) + ".linear_x.weight"))) {
+      pairReprUpdate<float>(s, zPair, attnMask, pairMask, puDims,
+                            root + ".pair_update_layers." + std::to_string(i), i);
+    }
     emitTap(("e/s" + std::to_string(i)).c_str(), s, n * D);
   }
 
+  // Stock EncoderTransformer hardcodes nn.LayerNorm on the latent head regardless of block norm_type.
   float* h = scratch<float>("rfd4p.enc.h", n * D);
   float* flat = scratch<float>("rfd4p.enc.flat", n * (size_t)d.latent * 2);
-  layerNorm(s, h, n, D, W(ewn("latent_decoder_mean_n_log_scale.0.weight")),
-            W(ewn("latent_decoder_mean_n_log_scale.0.bias")));
+  normSingle(s, h, n, D, optW(ewn("latent_decoder_mean_n_log_scale.0.weight")),
+             optW(ewn("latent_decoder_mean_n_log_scale.0.bias")), 1);
   linear<float, float>(h, flat, n, D, d.latent * 2,
                        ewn("latent_decoder_mean_n_log_scale.1.weight"), true);
+  addOptBias(flat, ewn("latent_decoder_mean_n_log_scale.1.bias"), n, d.latent * 2);
   emitTap("e/flat", flat, n * (size_t)d.latent * 2);
 
   encoderSampleK<<<blocks(n * (size_t)d.latent), 256, 0, STREAM>>>(flat, eps, emit, mean, logScale,

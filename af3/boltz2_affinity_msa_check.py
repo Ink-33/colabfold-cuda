@@ -43,10 +43,15 @@ def dump(yaml, out, flags):
 
 def ours(d):
     idx = {}
-    for line in open(Path(d) / "model.idx"):
-        k, name, *rest = line.split()
-        idx[name] = (k, rest)
-    raw = open(Path(d) / "model.bin", "rb").read()
+    with open(Path(d) / "model.idx") as f:
+        for line in f:
+            parts = line.split()
+            if not parts:
+                continue
+            k, name, *rest = parts
+            idx[name] = (k, rest)
+    with open(Path(d) / "model.bin", "rb") as f:
+        raw = f.read()
 
     def get(name):
         k, (off, n) = idx[name]
@@ -74,7 +79,10 @@ def compare(out, mine):
 
     def in31(p):
         p = p.reshape(T, 33)
-        if np.abs(p[:, [0, 32]]).max() > 0:
+        unused = p[:, [0, 32]]
+        if not np.isfinite(unused).all():
+            raise SystemExit("Boltz's profile has non-finite values in <pad> or DN")
+        if unused.size and np.abs(unused).max() > 0:
             raise SystemExit("Boltz's profile puts weight on <pad> or DN, which this comparison has no class for")
         out = np.zeros((T, 31))
         for k, v in to31.items():
@@ -86,11 +94,20 @@ def compare(out, mine):
         theirs = theirs.astype(np.float64).reshape(T, -1)
         if mine_v.size != theirs.size:
             raise SystemExit(f"{name}: {mine_v.size} values against Boltz's {theirs.size} ({T} tokens x {theirs.shape[1]})")
-        d = np.abs(mine_v.reshape(theirs.shape) - theirs)
-        print(f"{name}: max |ours - Boltz| {d.max():.3e}" + (f" (worst token {int(d.max(axis=1).argmax())})" if d.max() > 1e-5 else ""))
-        if d.max() > 1e-5:
+        mine_2d = mine_v.reshape(theirs.shape)
+        nonfinite = (~np.isfinite(mine_2d)) | (~np.isfinite(theirs))
+        with np.errstate(invalid="ignore"):
+            d = np.abs(mine_2d - theirs)
+        max_d = float(d.max()) if d.size else 0.0
+        failed = bool(nonfinite.any()) or not np.isfinite(max_d) or max_d > 1e-5
+        if failed:
+            worst_tok = int(nonfinite.any(axis=1).argmax()) if nonfinite.any() else int(d.max(axis=1).argmax())
+            print(f"{name}: max |ours - Boltz| {max_d:.3e} (worst token {worst_tok})")
             bad.append(name)
-    if float(np.abs(g["deletion_mean_affinity"][live]).max()) != 0.0:
+        else:
+            print(f"{name}: max |ours - Boltz| {max_d:.3e}")
+    dma = g["deletion_mean_affinity"][live]
+    if not np.isfinite(dma).all() or (dma.size and float(np.abs(dma).max()) != 0.0):
         bad.append("Boltz's affinity deletion mean is not zero")
     print("identical" if not bad else "DIFFER: " + ", ".join(bad))
     sys.exit(1 if bad else 0)

@@ -344,16 +344,92 @@ pwaNormProjK(const float* __restrict__ z, const float* __restrict__ scale, const
   }
   if (lane < H) b[row * H + lane] = dot[lane];
 }
+__global__ void pwaToHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) y[t] = __float2half_rn(x[t]);
+}
+__global__ void pwaToHalfPadK(const float* __restrict__ x, half* __restrict__ y, int T, int Tp, int Hh) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)Hh * Tp * Tp) return;
+  const int j = (int)(t % Tp), i = (int)((t / Tp) % Tp), h = (int)(t / ((size_t)Tp * Tp));
+  y[t] = i < T && j < T ? __float2half_rn(x[((size_t)h * T + i) * T + j]) : __float2half_rn(0.f);
+}
+// o[(hc), s, i] * sigmoid(g[...]) from the padded [(hc)][s][Tp] to the unpadded [(hc)][s][T]: a block a (hc, s) row at a time
+__global__ void pwaGateUnpadK(const half* __restrict__ o, const half* __restrict__ g, half* __restrict__ y,
+                              int T, int Tp, int S, int HC) {
+  for (size_t row = blockIdx.x; row < (size_t)HC * S; row += gridDim.x) {
+    const half* op = o + row * Tp; const half* gp = g + row * Tp; half* yp = y + row * T;
+    for (int i = threadIdx.x; i < T; i += blockDim.x)
+      yp[i] = __float2half_rn(__half2float(op[i]) * sigm(__half2float(__ldg(gp + i))));
+  }
+}
+__global__ void pwaGateHalfK(half2* __restrict__ o, const half2* __restrict__ g, size_t n2) {   // o *= sigmoid(g)
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n2) return;
+  const float2 ov = __half22float2(o[t]), gv = __half22float2(__ldg(g + t));
+  o[t] = __floats2half2_rn(ov.x * sigm(gv.x), ov.y * sigm(gv.y));
+}
 inline void pairWeightedAveraging(float* m, const float* z, int l) {
   const int T = D_.T, S = D_.S, Cm = 128, C = 256, Hh = 8, Ch = 32;
   const std::string p = SE + "msa_module/layers/pair_weighted_averaging/";
   auto w = [&](const std::string& n) { return PL(p + n, l); };
   size_t R = (size_t)S * T, Pn = (size_t)T * T;
+  if (FAST && S > 4) {
+    // The 16-bit run with an alignment (as msa_transition beside it): the normed rows, v, g, the weights and o in f16,
+    // f32 accumulation, the residual added in f32 - the module's three [S*T, 256] tensors were its cost in f32.
+    // v, g, o transposed, [(h, c)][(s, j)], so a head's averaging is one GEMM; and each row block s padded from T to Tp
+    // (a multiple of 8, the pad rows zero), so every leading dimension is 16-byte aligned - at T odd cuBLAS took an
+    // align-1 kernel for the averaging (4.9 ms a call on 5CAJ).
+    const int Tp = (T + 7) & ~7;
+    const size_t Rp = (size_t)S * Tp;
+    half* mnh = scratch<half>("be2.pwa.mnh", R * Cm);
+    lnTo<half>(m, mnh, R, Cm, w("norm_m/weight"), w("norm_m/bias"));
+    half* mnp = scratch<half>("be2.pwa.mnp", Rp * Cm);
+    CK(cudaMemcpy2DAsync(mnp, (size_t)Tp * Cm * 2, mnh, (size_t)T * Cm * 2, (size_t)T * Cm * 2, S, cudaMemcpyDeviceToDevice, STREAM));
+    if (Tp > T) CK(cudaMemset2DAsync(mnp + (size_t)T * Cm, (size_t)Tp * Cm * 2, 0, (size_t)(Tp - T) * Cm * 2, S, STREAM));
+    half* vh = scratch<half>("be2.pwa.vh", Rp * Hh * Ch); half* gh = scratch<half>("be2.pwa.gh", Rp * Hh * Ch);
+    const half* Wm = halfMirror<half>(w("proj_m/weight"), (size_t)Hh * Ch * Cm);
+    const half* Wg = halfMirror<half>(w("proj_g/weight"), (size_t)Hh * Ch * Cm);
+    const half* Wo = halfMirror<half>(w("proj_o/weight"), (size_t)Cm * Hh * Ch);
+    const float one = 1.f, zero = 0.f;
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)Rp, Hh * Ch, Cm, &one, mnp, CUDA_R_16F, Cm, Wm, CUDA_R_16F, Cm,
+                    &zero, vh, CUDA_R_16F, (int)Rp, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)Rp, Hh * Ch, Cm, &one, mnp, CUDA_R_16F, Cm, Wg, CUDA_R_16F, Cm,
+                    &zero, gh, CUDA_R_16F, (int)Rp, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    float* b = scratch<float>("be2.pwa.b", Pn * Hh);
+    pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
+    float* wts = scratch<float>("be2.pwa.w", (size_t)Hh * Pn);
+    pwaSoftmaxK<<<(unsigned)(((size_t)Hh * T + 7) / 8), 256, 0, STREAM>>>(b, wts, T, Hh);
+    // the weights [h][i][j] padded to [h][Tp][Tp] with zeros: pad keys weigh nothing, pad queries give o = 0
+    half* wh = scratch<half>("be2.pwa.wh", (size_t)Hh * Tp * Tp);
+    pwaToHalfPadK<<<blocks((size_t)Hh * Tp * Tp), 256, 0, STREAM>>>(wts, wh, T, Tp, Hh);
+    half* oh = scratch<half>("be2.pwa.oh", Rp * Hh * Ch);
+    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Tp, Ch * S, Tp, &one, wh, CUDA_R_16F, Tp, (long long)Tp * Tp,
+                                  vh, CUDA_R_16F, Tp, (long long)Ch * Rp, &zero, oh, CUDA_R_16F, Tp, (long long)Ch * Rp, Hh,
+                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    // the gate, writing o back UNPADDED ([(h, c)][(s, i)], i < T), so proj_o is one GEMM into m (batched over s it took
+    // an align-1 kernel, 2.4 ms a call against 0.7)
+    half* og = scratch<half>("be2.pwa.og", R * Hh * Ch);
+    pwaGateUnpadK<<<(unsigned)std::min<size_t>((size_t)Hh * Ch * S, 65535u * 8), 256, 0, STREAM>>>(oh, gh, og, T, Tp, S, Hh * Ch);
+    CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, Cm, (int)R, Hh * Ch, &one, Wo, CUDA_R_16F, Hh * Ch, og, CUDA_R_16F, (int)R,
+                    &one, m, CUDA_R_32F, Cm, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return;
+  }
   float* mn = scratch<float>("be2.pwa.mn", R * Cm);
   layerNorm(m, mn, R, Cm, w("norm_m/weight"), w("norm_m/bias"));
   float* v = scratch<float>("be2.pwa.v", R * Hh * Ch); float* g = scratch<float>("be2.pwa.g", R * Hh * Ch);
-  linear(mn, w("proj_m/weight"), v, R, Cm, Hh * Ch);
-  linear(mn, w("proj_g/weight"), g, R, Cm, Hh * Ch);
+  // With an alignment (S > 1, f32 GEMMs) v, g and o are held TRANSPOSED, [(h, c)][(s, j)]: a head's v is then one
+  // [(c, s)][j] matrix and the averaging one GEMM a head (261 x S*32 x 261) where it was S GEMMs of 32 x 261 x 261 -
+  // 27 TFLOP/s on the A100 in TF32. proj_m and proj_g write that layout directly, proj_o reads it transposed.
+  const bool tr = S > 1 && !GEMM_HALF;
+  if (tr) {
+    const float one = 1.f, zero = 0.f;
+    CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)R, Hh * Ch, Cm, &one, mn, Cm, w("proj_m/weight"), Cm, &zero, v, (int)R));
+    CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)R, Hh * Ch, Cm, &one, mn, Cm, w("proj_g/weight"), Cm, &zero, g, (int)R));
+  } else {
+    linear(mn, w("proj_m/weight"), v, R, Cm, Hh * Ch);
+    linear(mn, w("proj_g/weight"), g, R, Cm, Hh * Ch);
+  }
   float* b = scratch<float>("be2.pwa.b", Pn * Hh);
   pwaNormProjK<<<(unsigned)((Pn + 7) / 8), 256, 0, STREAM>>>(z, w("norm_z/weight"), w("norm_z/bias"), w("proj_z/weight"), b, Pn);
   float* wts = scratch<float>("be2.pwa.w", (size_t)Hh * Pn);
@@ -362,7 +438,11 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   const float one = 1.f, zero = 0.f;
   // o[s, i, h, :] = sum_j w[h, i, j] v[s, j, h, :], a batch over the rows s for each head
   // When S == 1, all 8 heads have constant stride (strideA = Ch, strideB = Pn, strideC = Ch), so issue 1 batched GEMM.
-  if (S == 1) {
+  if (tr) {
+    // o_h[(c, s), i] = sum_j w[h, i, j] v_h[(c, s), j]
+    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, T, Ch * S, T, &one, wts, T, (long long)Pn,
+                                 v, T, (long long)Ch * R, &zero, o, T, (long long)Ch * R, Hh));
+  } else if (S == 1) {
     CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, Ch, T, T, &one,
                                  v, Hh * Ch, Ch, wts, T, (long long)Pn, &zero,
                                  o, Hh * Ch, Ch, Hh));
@@ -373,7 +453,8 @@ inline void pairWeightedAveraging(float* m, const float* z, int l) {
   }
   size_t nrg = R * Hh * Ch;
   sigmoidMulK<<<blocks(((nrg & 3) == 0 && (((uintptr_t)o | (uintptr_t)g) & 15) == 0) ? (nrg >> 2) : nrg), 256, 0, STREAM>>>(o, g, o, nrg);
-  linear(o, w("proj_o/weight"), m, R, Hh * Ch, Cm, 1.f);
+  if (tr) CB(cublasSgemm(H, CUBLAS_OP_T, CUBLAS_OP_T, Cm, (int)R, Hh * Ch, &one, w("proj_o/weight"), Hh * Ch, o, (int)R, &one, m, Cm));
+  else linear(o, w("proj_o/weight"), m, R, Hh * Ch, Cm, 1.f);
 }
 // OuterProductMeanVanilla: the mean is over VALID ROWS (rows with any live entry), not per pair
 __global__ void opmPackK(const float* proj, float* a, float* b, size_t R, int T, int Co) {   // [R, 2Co] -> a, b [S][T*Co]
@@ -398,16 +479,41 @@ inline void outerProductMean(const float* m, float* z, int l) {
   auto w = [&](const std::string& n) { return PL(p + n, l); };
   const int Co = dimP(p + "proj_ab/weight", 1) / 2;
   size_t R = (size_t)S * T;
+  const size_t TC = (size_t)T * Co;
+  int bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)32 << 20) / (Co * TC)));
+  const float one = 1.f, zero = 0.f, inv = 1.f / (float)D_.nValidRows;
+  if (FAST && S > 4) {
+    // The 16-bit run with an alignment: the normed rows and a, b in f16 (a and b projected straight into their
+    // [S][T*Co] layouts, no pack), the contraction over the S rows on the f16 tensor cores with f32 accumulation -
+    // twice TF32's rate, and it ran at 131 TFLOP/s of TF32's 156.
+    half* mnh = scratch<half>("be2.opm.mnh", R * Cm);
+    lnTo<half>(m, mnh, R, Cm, w("norm/weight"), w("norm/bias"));
+    const half* wAB = halfMirror<half>(w("proj_ab/weight"), (size_t)2 * Co * Cm);
+    half* ah = scratch<half>("be2.opm.ah", R * Co); half* bh = scratch<half>("be2.opm.bh", R * Co);
+    linearPre<half, half>(mnh, wAB, ah, R, Cm, Co);
+    linearPre<half, half>(mnh, wAB + (size_t)Co * Cm, bh, R, Cm, Co);
+    float* x = scratch<float>("be2.opm.x", (size_t)bi * Co * TC);
+    half* yh = reinterpret_cast<half*>(scratch<__nv_bfloat16>("ftri.a", (size_t)bi * T * Co * Co));
+    const half* wProjO = halfMirror<half>(w("proj_o/weight"), (size_t)C * Co * Co);
+    for (int i0 = 0; i0 < T; i0 += bi) {
+      int n = std::min(bi, T - i0);
+      CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)TC, n * Co, S, &one, bh, CUDA_R_16F, (int)TC,
+                      ah + (size_t)i0 * Co, CUDA_R_16F, (int)TC, &zero, x, CUDA_R_32F, (int)TC,
+                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      opmPermuteRowsK<half><<<blocks((size_t)n * T * Co * Co), 256, 0, STREAM>>>(x, yh, n, T, Co, inv);
+      float* zr = z + (size_t)i0 * T * C;
+      linearPre<half>(yh, wProjO, zr, (size_t)n * T, Co * Co, C, 1.f);
+      addBiasRows(zr, w("proj_o/bias"), (size_t)n * T, C);
+    }
+    return;
+  }
   float* mn = scratch<float>("be2.opm.mn", R * Cm);
   layerNorm(m, mn, R, Cm, w("norm/weight"), w("norm/bias"));
   float* proj = scratch<float>("be2.opm.proj", R * 2 * Co);
   linear(mn, w("proj_ab/weight"), proj, R, Cm, 2 * Co);
   float* a = scratch<float>("be2.opm.a", R * Co); float* b = scratch<float>("be2.opm.b", R * Co);
   opmPackK<<<blocks(R * 2 * Co), 256, 0, STREAM>>>(proj, a, b, R, T, Co);
-  const size_t TC = (size_t)T * Co;
-  int bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)32 << 20) / (Co * TC)));
   float* x = scratch<float>("be2.opm.x", (size_t)bi * Co * TC);
-  const float one = 1.f, zero = 0.f, inv = 1.f / (float)D_.nValidRows;
   if (FAST) {
     half* yh = reinterpret_cast<half*>(scratch<__nv_bfloat16>("ftri.a", (size_t)bi * T * Co * Co));
     const half* wProjO = halfMirror<half>(w("proj_o/weight"), (size_t)C * Co * Co);

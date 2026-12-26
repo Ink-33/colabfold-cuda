@@ -10,19 +10,21 @@ from check_inference import BIN, SEQ
 
 def run(work, lengths, extra, *, direct=False, parking=False):
     sequences = [f"--sequence={(SEQ * (1 + n // len(SEQ)))[:n]}" for n in lengths]
-    if direct:
-        args = ["--out=fold0.pdb", sequences[0]]
-    else:
-        (work / "jobs").write_text("".join(f"fold{i}.pdb {seq}\n" for i, seq in enumerate(sequences)))
-        args = ["--batch=jobs"]
-    result = subprocess.run([BIN, "--model=ef2-fast-600m", "--passes=1", "--steps=4", "--seed=7",
-                             "--mem", *args, *extra], cwd=work, capture_output=True, text=True, check=True)
-    if parking:
-        assert "tower parked off the device" in result.stdout, "increase --pressure to exercise parking"
-        assert "tower back on the device" in result.stdout
-    return [tuple(hashlib.sha256((work / f"fold{i}{suffix}").read_bytes()).digest()
-                  for suffix in (".pdb", "_confidences.json", "_summary_confidences.json"))
-            for i in range(len(lengths))]
+    with TemporaryDirectory(dir=work) as sub:
+        run_dir = Path(sub)
+        if direct:
+            args = ["--out=fold0.pdb", sequences[0]]
+        else:
+            (run_dir / "jobs").write_text("".join(f"fold{i}.pdb {seq}\n" for i, seq in enumerate(sequences)))
+            args = ["--batch=jobs"]
+        result = subprocess.run([BIN, "--model=ef2-fast-600m", "--passes=1", "--steps=4", "--seed=7",
+                                 "--mem", *args, *extra], cwd=run_dir, capture_output=True, text=True, check=True)
+        if parking:
+            assert "tower parked off the device" in result.stdout, "increase --pressure to exercise parking"
+            assert "tower back on the device" in result.stdout
+        return [tuple(hashlib.sha256((run_dir / f"fold{i}{suffix}").read_bytes()).digest()
+                      for suffix in (".pdb", "_confidences.json", "_summary_confidences.json"))
+                for i in range(len(lengths))]
 
 
 if __name__ == "__main__":

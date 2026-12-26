@@ -100,6 +100,9 @@ inline void templateEmbedding(float* pair, const float* pairMask, int L, bool pa
   if (T == 0) {
     static LF_TLS int* zi = nullptr; static LF_TLS float* zp = nullptr; static LF_TLS float* zm = nullptr; static LF_TLS int zl = 0;
     if (zl < L) {
+      if (zi) { CK(lfFree(zi)); zi = nullptr; }
+      if (zp) { CK(lfFree(zp)); zp = nullptr; }
+      if (zm) { CK(lfFree(zm)); zm = nullptr; }
       zi = dallocT<int>(L); zp = dalloc((size_t)L * 37 * 3); zm = dalloc((size_t)L * 37);
       CK(cudaMemset(zi, 0, L * 4)); CK(cudaMemset(zp, 0, (size_t)L * 37 * 3 * 4)); CK(cudaMemset(zm, 0, (size_t)L * 37 * 4));
       zl = L;
@@ -295,17 +298,22 @@ inline std::string monomerTemplateStack() {
 inline int monomerTemplateBlocks() {
   return (int)dimW(monomerTemplateStack() + "pair_transition/transition1/weights", 0);
 }
+// What the pair stack makes of the templates reads the templates alone, never the pair (the multimer's reads the query
+// pair, so it has no such form): the same representations every pass. `keep` leaves them in slots no other module's
+// scratch shares (tmplheld., not in SHARED_FAMILIES), and `held` says a pass of this fold has: only the attention
+// against this pass's pair is left. The caller sets `held` from the pass number, so nothing crosses a fold.
 inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, int T, bool pairOnes = false,
-                                      const af2drop::Masks& masks = {}) {
+                                      const af2drop::Masks& masks = {}, bool keep = false, bool held = false) {
   const std::string TE = "evoformer/template_embedding/", S = TE + "single_template_embedding/";
   const std::string PS = monomerTemplateStack();
   const int C = 64, Cz = 128;
   size_t pairs = (size_t)L * L;
   if (T > 8) { fprintf(stderr, "at most 8 templates\n"); lfExit(1); }
-  float* reps = scratch<float>("mtmpl.reps", (size_t)T * pairs * C);
+  const bool one = FAST && T == 1;      // (one template: its attention weight is 1, and its values are all that is read)
+  float* reps = one && held ? nullptr : scratch<float>(keep && !one ? "tmplheld.reps" : "mtmpl.reps", (size_t)T * pairs * C);
   int nb = monomerTemplateBlocks();
   auto pairInput = FAST ? templatePairInputMonomerK<true> : templatePairInputMonomerK<false>;
-  for (int k = 0; k < T; ++k) {
+  for (int k = 0; k < T && !held; ++k) {
     float* act = reps + (size_t)k * pairs * C;
     pairInput<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(Idev("t/aatype") + (size_t)k * L,
       W("t/positions") + (size_t)k * L * 37 * 3, W("t/mask") + (size_t)k * L * 37,
@@ -314,27 +322,27 @@ inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, 
       triangleUpdates(act, pairMask, L, C, PS, b, pairOnes, true, masks.block(k * nb + b));
       transition(act, pairs, C, PS + "pair_transition", b);
     }
-    if (FAST && T == 1) {
-      const std::string A = TE + "attention/";
-      int Hh = (int)dimW(A + "query_w", 1), D = (int)dimW(A + "query_w", 2), Wd = Hh * D;
-      half* rh = scratch<half>("mtmpl.rh", pairs * C);
-      layerNormVK<64, float, half><<<lnVGrid(pairs), 256, 0, STREAM>>>(
-        act, rh, pairs, P(S + "output_layer_norm/scale"), P(S + "output_layer_norm/offset"));
-      half* vvh = scratch<half>("mtmpl.vh", pairs * Wd);
-      ltGemm(rh, PH(A + "value_w"), vvh, true, pairs, C, Wd, nullptr, false, 0.f);
-      if (!AF2_P16) {
-        ltGemm(vvh, PH(A + "output_w"), pair, false, pairs, Wd, Cz, P(A + "output_b"), false, 1.f);
-        return;
-      }
-      float* out = scratch<float>("mtmpl.out", pairs * Cz);
-      ltGemm(vvh, PH(A + "output_w"), out, false, pairs, Wd, Cz, nullptr, false, 0.f);
-      addIntoPairK<__nv_bfloat16, float><<<blocks((pairs * Cz + 3) / 4), 256, 0, STREAM>>>(pair, out, pairs * Cz, P(A + "output_b"));
-      return;
-    }
-    layerNorm(act, act, pairs, C, S + "output_layer_norm");
+    if (!one) layerNorm(act, act, pairs, C, S + "output_layer_norm");
   }
   const std::string A = TE + "attention/";
   int Hh = (int)dimW(A + "query_w", 1), D = (int)dimW(A + "query_w", 2), Wd = Hh * D;
+  if (one) {
+    half* vvh = scratch<half>(keep ? "tmplheld.vh" : "mtmpl.vh", pairs * Wd);
+    if (!held) {
+      half* rh = scratch<half>("mtmpl.rh", pairs * C);
+      layerNormVK<64, float, half><<<lnVGrid(pairs), 256, 0, STREAM>>>(
+        reps, rh, pairs, P(S + "output_layer_norm/scale"), P(S + "output_layer_norm/offset"));
+      ltGemm(rh, PH(A + "value_w"), vvh, true, pairs, C, Wd, nullptr, false, 0.f);
+    }
+    if (!AF2_P16) {
+      ltGemm(vvh, PH(A + "output_w"), pair, false, pairs, Wd, Cz, P(A + "output_b"), false, 1.f);
+      return;
+    }
+    float* out = scratch<float>("mtmpl.out", pairs * Cz);
+    ltGemm(vvh, PH(A + "output_w"), out, false, pairs, Wd, Cz, nullptr, false, 0.f);
+    addIntoPairK<__nv_bfloat16, float><<<blocks((pairs * Cz + 3) / 4), 256, 0, STREAM>>>(pair, out, pairs * Cz, P(A + "output_b"));
+    return;
+  }
   float* vv = scratch<float>("mtmpl.v", (size_t)T * pairs * Wd);
   gemm(reps, P(A + "value_w"), vv, (size_t)T * pairs, C, Wd);
   float* o = vv;

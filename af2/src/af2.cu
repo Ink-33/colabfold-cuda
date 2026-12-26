@@ -11,10 +11,22 @@
 #define LF_ACC16 1                // the flash, grid output and transition kernels accumulate in f16 (af3/src/flash.cuh)
 // ...and its output: stdout, stderr and printf through the thread's job log when --multi's serveJobs has set one
 // (lfio::log, af3/src/common.cuh), the process's otherwise - every system header that names them first
+#define LF_FLASH90_LINKED 1    // (af3's flash90*.cu units are linked in - build.sh - and flash90.cuh launches theirs)
+#ifndef LF_AF2_PAIR_FUSE
+#define LF_AF2_PAIR_FUSE 1     // (build.sh af2 --define=LF_AF2_PAIR_FUSE=0: unfused toutg90K + gin90K + goutg90K)
+#endif
+#ifndef LF_AF2_TOUT_TIN
+#define LF_AF2_TOUT_TIN 1      // (build.sh af2 --define=LF_AF2_TOUT_TIN=0: unfused outgoing toutg90K + incoming tin90K)
+#endif
+#ifndef LF_AF2_TOUT_TIN8
+#define LF_AF2_TOUT_TIN8 1     // (build.sh af2 --define=LF_AF2_TOUT_TIN8=0: 2-WG tin90 + unfused --fp8 outgoing tout/incoming tin)
+#endif
+#define LF_PAIR90_TU_SPLIT 1   // (af3's tout90_tu.cu and gout90_tu.cu are linked in - build.sh)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdarg>
+#include <cctype>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -53,6 +65,10 @@ inline FILE* processErr() { return stderr; }
 #include <thread>
 #include <cerrno>
 #include "templates.cuh"
+// (AlphaFold 2 monomers with templates: the template pair stack runs in the first pass only; 0: in every pass)
+#ifndef LF_AF2_TMPL_ONCE
+#define LF_AF2_TMPL_ONCE 1
+#endif
 #ifdef AF2_DROPOUT_TEST
 #include "dropout_test.cuh"
 #endif
@@ -150,6 +166,40 @@ __global__ void tmInterfaceK(const float* logits, size_t rows, size_t r0, int L,
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); t += __shfl_xor_sync(~0u, t, o); }
   if (lane == 0) out[p] = t / s;
 }
+// paeTmPairsK + tmInterfaceK in one warp-cooperative pass over the 64 PAE logits (one load, one max, one expf per bin),
+// preserving exact arithmetic and warp-reduction order so PAE, global TM and interface TM stay bit-identical.
+__global__ void paeTmInterfacePairsK(const float* __restrict__ logits, size_t rows, size_t r0, int L, float d0,
+                                     const int* __restrict__ chainOf, int nc, const float* __restrict__ d0s,
+                                     float* __restrict__ pae, double* __restrict__ tm, double* __restrict__ tmI) {
+  size_t r = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  int lane = threadIdx.x & 31;
+  if (r >= rows) return;
+  const size_t p = r0 + r;
+  const float d0i = d0s[chainOf[p / L] * nc + chainOf[p % L]];
+  const float* l = logits + r * 64;
+  float l0 = l[lane], l1 = l[lane + 32], mx = fmaxf(l0, l1);
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  double s = 0, e = 0, t = 0, ti = 0;
+  for (int k = 0; k < 2; ++k) {
+    int b = lane + k * 32;
+    float c = b < 63 ? b * 0.5f + 0.25f : 62 * 0.5f + 0.25f + 0.5f;
+    double w = expf((k ? l1 : l0) - mx);
+    s += w;
+    e += w * c;
+    t += w / (1 + (c / d0) * (c / d0));
+    ti += w / (1 + (c / d0i) * (c / d0i));
+  }
+  for (int o = 16; o; o >>= 1) {
+    s += __shfl_xor_sync(~0u, s, o);
+    e += __shfl_xor_sync(~0u, e, o);
+    t += __shfl_xor_sync(~0u, t, o);
+    ti += __shfl_xor_sync(~0u, ti, o);
+  }
+  if (lane == 0) { pae[r] = (float)(e / s); tm[r] = t / s; tmI[p] = ti / s; }
+}
+#ifndef LF_AF2_FUSE_PAE_TM
+#define LF_AF2_FUSE_PAE_TM 1       // (build.sh af2 --define=LF_AF2_FUSE_PAE_TM=0: separate paeTmPairsK + tmInterfaceK)
+#endif
 // the predicted TM-score from the per-pair terms: the best row's mean (over the other chains' columns for the interface)
 static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector<int>& asym, bool interface) {
   float best = 0;
@@ -208,10 +258,10 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
 static inline std::vector<float> contactsChunked(const float* pair, int L);   // (below)
 static inline void distogramChunked(const float* pair, int L, const std::string& path);   // (below)
 static LF_TLS bool saveDistogram = false;   // --save-distogram: <stem>_distogram.npy, the head's probabilities, as cf-af3's
-void writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
-                             const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
-                             const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
-                             double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
+int writeConfidences(const std::string& pdb, const float* pair, int L, const float* mask37, const std::vector<int>& aatype,
+                     const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
+                     const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
+                     double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
   std::string stem = pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
   size_t pairs = (size_t)L * L;
   std::vector<float> centres(64);
@@ -229,7 +279,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     contact = download(cp, pairs);
   }
   if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
-    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); lfExit(1); }
+    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
     distogramChunked(pair, L, stem + "_distogram.npy");
   }
   auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
@@ -255,7 +305,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < L; ++i) fprintf(f, "%s%d", i ? ", " : "", ri[i] + 1);
   fprintf(f, "]}\n");
-  fclose(f);
+  closeOut(f, stem + "_confidences.json");
   // the chain-level fields under AlphaFold 3's names and definitions (cpp/featurise/ptm.h), as af3 and ef2
   // write them and the page's AF2 archive does: chain_ptm, chain_iptm (a complex), chain_pair_iptm, chain_pair_pae_min
   // and chain_plddt, each in chain order
@@ -293,7 +343,8 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   list(f, "chain_plddt", chainPlddt);
   fprintf(f, "\"ptm\": %.4f, \"iptm\": %s, \"mean_plddt\": %.2f}\n", ptm,
           std::isfinite(iptm) ? std::to_string(iptm).c_str() : "null", mean);
-  fclose(f);
+  closeOut(f, stem + "_summary_confidences.json");
+  return 0;
 }
 
 // --frames=DIR: each pass streamed as the page shows a local AF2 fold's - its structure (superposed onto
@@ -325,6 +376,53 @@ __global__ void paeTmK(const float* logits, size_t pairs, float d0, float* pae, 
     t += __shfl_xor_sync(~0u, t, o);
   }
   if (lane == 0) { pae[ij] = e / s; tm[ij] = t / s; }
+}
+#ifndef LF_AF2_TAP_OPT
+#define LF_AF2_TAP_OPT 1           // (build.sh af2 --define=LF_AF2_TAP_OPT=0: full paeTmK + host O(L^2) tap TM)
+#endif
+// TM-only variant of paeTmK for tapPass when --frames is off (WARP #8071580364): skips the PAE expectation
+// sum, shuffle, division and 4*L^2 paeF write. Bit-identical tm[ij] to paeTmK.
+__global__ void tmOnlyK(const float* __restrict__ logits, size_t pairs, float d0, float* __restrict__ tm) {
+  size_t ij = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  int lane = threadIdx.x & 31;
+  if (ij >= pairs) return;
+  const float* l = logits + ij * 64;
+  const float step = 31.f / 62;
+  float l0 = l[lane], l1 = l[lane + 32], mx = fmaxf(l0, l1);
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
+  float s = 0, t = 0;
+  for (int k = 0; k < 2; ++k) {
+    int b = lane + k * 32;
+    float c = b < 63 ? b * step + step / 2 : 62 * step + step / 2 + step;
+    float p = expf((k ? l1 : l0) - mx);
+    s += p; t += p / (1 + (c / d0) * (c / d0));
+  }
+  for (int o = 16; o; o >>= 1) {
+    s += __shfl_xor_sync(~0u, s, o);
+    t += __shfl_xor_sync(~0u, t, o);
+  }
+  if (lane == 0) tm[ij] = t / s;
+}
+// Per-row FP64 sums of tapPass's float tm[L, L] (KITE #8071595798): outputs [L, 2] = (all-column sum, inter-chain sum),
+// cutting D2H transfer and pinned reservation from 4*L^2 to 16*L bytes. For L <= 8192 and finite TM terms in [2^-16, 2),
+// every binary32 value is an exact multiple of 2^-39 and every partial sum < 2^14, so the FP64 tree sum is bit-exact.
+__global__ void tmTapRowsK(const float* __restrict__ tm, const int* __restrict__ asym, double* __restrict__ rows, int L) {
+  const int i = blockIdx.x;
+  const int ai = asym[i];
+  __shared__ double s[2][256];
+  double sum = 0, isum = 0;
+  for (int j = threadIdx.x; j < L; j += blockDim.x) {
+    double v = (double)tm[(size_t)i * L + j];
+    sum += v;
+    if (ai != asym[j]) isum += v;
+  }
+  s[0][threadIdx.x] = sum; s[1][threadIdx.x] = isum;
+  __syncthreads();
+  for (int o = blockDim.x / 2; o; o >>= 1) {
+    if (threadIdx.x < o) { s[0][threadIdx.x] += s[0][threadIdx.x + o]; s[1][threadIdx.x] += s[1][threadIdx.x + o]; }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) { rows[2 * i] = s[0][0]; rows[2 * i + 1] = s[1][0]; }
 }
 // P(distance < 8 A) from the symmetrised distogram logits: bins 0..18 (breaks 2.3125 + 0.3125 b)
 __global__ void contact8K(const float* logits, size_t pairs, float* out) {
@@ -433,6 +531,21 @@ static double caPairChange(const std::vector<float>& a, const std::vector<float>
 // <stem>_relaxed.pdb - natively, on this GPU (omm/relax/relax_lib.cu)
 namespace omm_relax { std::string relaxPdbText(const std::string& pdb, int maxOuter, int maxIterations, unsigned seed, std::string& summary); }
 static LF_TLS bool RELAX = false;
+static bool parseTolerance(const char* s, double& out) {
+  if (!s || !*s || std::isspace((unsigned char)*s)) {
+    fprintf(stderr, "Error: invalid --tolerance=%s (expected a finite non-negative number)\n", s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  double v = std::strtod(s, &end);
+  if (errno == ERANGE || end == s || *end != '\0' || !std::isfinite(v) || v < 0.0 || std::signbit(v)) {
+    fprintf(stderr, "Error: invalid --tolerance=%s (expected a finite non-negative number)\n", s);
+    return false;
+  }
+  out = v;
+  return true;
+}
 struct DropoutOptions {
   bool enabled = false;
   long long seed = -1;    // prepared input's seed, else zero
@@ -472,6 +585,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     fprintf(stderr, "this checkpoint has no template embedder (models 3 to 5 are template-free): fold without --template\n");
     return 1;
   }
+  if (!warm && RELAX && cifPath(out)) {
+    fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str());
+    return 1;
+  }
   // Template torsions become extra MSA rows when the checkpoint carries the single embedder.
   // The template pair stack uses its own masks even for a bundle with no single embedder.
   if ((multimer || monomerTemplates) && M.has("w/evoformer/template_single_embedding/weights")) t.T = templates;
@@ -494,6 +611,35 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
   CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
   float* single = dalloc((size_t)L * 384);
+  cudaGraphExec_t graph = nullptr;
+  // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
+  bool released = false;
+  auto release = [&] {
+    if (released) return;
+    released = true;
+    const bool unwinding = std::uncaught_exceptions() > 0;
+    if (unwinding) cudaStreamSynchronize(STREAM);
+    for (float** p : {&t.msa, &t.extra, &t.pair, &t.pairMask, &prevRow, &prevPair, &prevPos, &single}) {
+      if (*p) {
+        const cudaError_t e = lfFree(*p);
+        *p = nullptr;
+        if (!unwinding) CK(e);
+      }
+    }
+    if (graph) {
+      const cudaError_t e = cudaGraphExecDestroy(graph);
+      graph = nullptr;
+      if (!unwinding) CK(e);
+    }
+    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
+    // (and the template pair stack's result, the one large buffer no other module's scratch shares: 1 GB at 1,000 residues with four
+    // templates, which a served process would hold through every later fold, whether that one reads it or not)
+    releaseScratchStream({ "tmplheld." });
+  };
+  struct ReleaseGuard {
+    decltype(release)& fn;
+    ~ReleaseGuard() { fn(); }
+  } releaseGuard{release};
   // --frames: the pass tap (see FRAMES_DIR) - host copies of what a pass's PDB needs, taken once
   std::vector<int> hAatype, hRi, hAsym; int hFirstAsym = 0;
   std::vector<double> passReference; double passCentre[3] = {};
@@ -501,8 +647,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // far the structure moved - caPairChange, the early stop's measure), and with --frames its files are written
   const bool tapPasses = !warm, writeFrames = !FRAMES_DIR.empty();
   const bool tapContacts = writeFrames && M.has("w/distogram_head/half_logits/weights");
+  const bool tapGpuRows = LF_AF2_TAP_OPT && L <= 8192;
   const float* mask37 = M.f("c/atom37_mask");
   std::vector<float> passMask = warm ? std::vector<float>() : std::vector<float>(M.f("seq_mask"), M.f("seq_mask") + L);
+  std::vector<int> hInterCount;
   auto lastPassPos = std::make_shared<std::vector<float>>();
   if (tapPasses) {
     hAatype.resize(L); hRi.resize(L); hAsym.resize(L);
@@ -510,8 +658,16 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     CK(cudaMemcpy(hRi.data(), Idev("residue_index"), L * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hAsym.data(), Idev("asym_id"), L * 4, cudaMemcpyDeviceToHost));
     hFirstAsym = *std::min_element(hAsym.begin(), hAsym.end());
-    TAP().reserve(passes, (size_t)L * 37 * 3 * 4 + (size_t)L * 50 * 4 + pairs * 4 + (writeFrames ? pairs * 2 : 0) + 4 * 256);
-    scratch<float>("tap.pae", pairs); scratch<float>("tap.tm", pairs);
+    if (tapGpuRows) {
+      ptm::Layout tl = ptm::layout(hAsym.data(), nullptr, L);
+      hInterCount.resize(L);
+      for (int i = 0; i < L; ++i) hInterCount[i] = L - tl.count[tl.of[i]];
+    }
+    const size_t tmTapBytes = tapGpuRows ? (size_t)L * 2 * 8 : pairs * 4;
+    TAP().reserve(passes, (size_t)L * 37 * 3 * 4 + (size_t)L * 50 * 4 + tmTapBytes + (writeFrames ? pairs * 2 : 0) + 4 * 256);
+    if (writeFrames || !LF_AF2_TAP_OPT) scratch<float>("tap.pae", pairs);
+    scratch<float>("tap.tm", pairs);
+    if (tapGpuRows) scratch<double>("tap.tmRows", (size_t)L * 2);
     for (int p = 0; p < passes; ++p) {
       std::string fp = "f" + std::to_string(p) + "/";
       M.f(fp + "msa_mask"); M.f(fp + "extra_msa_mask");
@@ -527,17 +683,21 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     main.reserve("dropout.main", L, 128, 256, mainBlocks);
     if (monomerTemplates) tmpl.reserve("dropout.template", L, 64, 0, templates * monomerTemplateBlocks());
   }
+  const bool tmplOnce = LF_AF2_TMPL_ONCE && monomerTemplates && !dropout.enabled && !tight;
   if (warm) passes = 1;
   StructureOut so{};
   float* plddtLogits = nullptr; float* paeLogits = nullptr;
-  if (profile && !warm) { prof::init(); prof::start(); }
+  prof::Window trace;
+  if (profile && !warm) { prof::init(); trace.start(); }
   auto tf = std::chrono::steady_clock::now();
   // everything after the embedder: the same launches on the same buffers every pass, so from pass 1
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
   auto rest = [&](bool check, int pass) {
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
-    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes, tmpl);
+    // (the monomer's template pair stack once a fold: pass 0 makes the representations, the passes after it and their graph
+    // read them. Not under dropout, which draws the stack new masks every pass, nor on a card short of room)
+    else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes, tmpl, tmplOnce, tmplOnce && pass > 0);
     if (tight) releaseScratch({ "tmpl.", "mtmpl." });      // (the triangle, attention and transition buffers cannot reuse these slots)
     if (t.T > 0) {
       templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, const_cast<float*>(t.msaMask) + (size_t)t.N * L);
@@ -551,7 +711,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
     for (int b = 0; b < extraBlocks; ++b) {
-      evoformerBlock(t, true, b, extra.block(b));
+      evoformerBlock(t, true, b, extra.block(b), b + 1 == extraBlocks);
       if (check && b == 0) checkOracle("extra block 0 pair", t.pair, pairs * 128, "o/extra1/pair");
     }
     if (check) checkOracle("extra stack pair", t.pair, pairs * 128, "o/extra/pair");
@@ -577,7 +737,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       }
     }
     for (int b = 0; b < mainBlocks; ++b) {
-      evoformerBlock(t, false, b, main.block(b));
+      evoformerBlock(t, false, b, main.block(b), b + 1 == mainBlocks && !check);
       if (check && b == 0) {
         checkOracle("evoformer block 0 msa", t.msa, (size_t)t.N * L * 256, "o/evo1/msa");
         checkOracle("evoformer block 0 pair", t.pair, pairs * 128, "o/evo1/pair");
@@ -675,7 +835,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("distogram logits", dg, pairs * 64, "o/full/distogram_logits");
     }
   };
-  cudaGraphExec_t graph = nullptr;
   // every pass after the first replays one graph of the pass's ~1,500-1,700 kernels: a replay closes the gaps between
   // launches, ~2 ms a pass at any length (A100: 68 residues 63.8 -> 57.7 ms over 4 passes, 261 301.5 -> 294.3). The
   // graph is captured right after pass 0 is LAUNCHED, while the GPU runs it - capturing is ~5 ms of host time and
@@ -693,12 +852,18 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
   if (!warm) lastShape = shape;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+  const char* replayEndsIn = nullptr;   // (the proof build's: a replay ends in the family its capture did, and the host sees none of it -
+#endif                                  // the heads' first buffer after it was a change of family, and the PAE logits were filled unread)
   auto capture = [&] {
     cudaGraph_t g;
     {
       std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);     // (no other thread's device-wide sync mid-capture)
       CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
       rest(false, 1);
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+      replayEndsIn = SCRIBBLE_LAST;
+#endif
       CK(cudaStreamEndCapture(STREAM, &g));
     }
     CK(cudaGraphInstantiate(&graph, g, 0));
@@ -710,13 +875,24 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto tapPass = [&](int pass) {
     if (!tapPasses) return;
     float d0 = 1.24f * std::cbrt((float)std::max(L, 19) - 15.f) - 1.8f;
-    float* paeF = scratch<float>("tap.pae", pairs); float* tmF = scratch<float>("tap.tm", pairs);
+    float* paeF = (writeFrames || !LF_AF2_TAP_OPT) ? scratch<float>("tap.pae", pairs) : nullptr;
+    float* tmF = scratch<float>("tap.tm", pairs);
     if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* lg, size_t r0, size_t r) {
-      paeTmK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(lg, r, d0, paeF + r0, tmF + r0);
+      if (paeF) paeTmK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(lg, r, d0, paeF + r0, tmF + r0);
+      else tmOnlyK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(lg, r, d0, tmF + r0);
     });
-    else paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, paeF, tmF);
-    std::vector<std::pair<const void*, size_t>> parts = {{so.pos37, (size_t)L * 37 * 3 * 4}, {plddtLogits, (size_t)L * 50 * 4},
-                                                         {tmF, pairs * 4}};
+    else {
+      if (paeF) paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, paeF, tmF);
+      else tmOnlyK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, tmF);
+    }
+    std::vector<std::pair<const void*, size_t>> parts = {{so.pos37, (size_t)L * 37 * 3 * 4}, {plddtLogits, (size_t)L * 50 * 4}};
+    if (tapGpuRows) {
+      double* tmRowsD = scratch<double>("tap.tmRows", (size_t)L * 2);
+      tmTapRowsK<<<L, 256, 0, STREAM>>>(tmF, Idev("asym_id"), tmRowsD, L);
+      parts.push_back({tmRowsD, (size_t)L * 2 * 8});
+    } else {
+      parts.push_back({tmF, pairs * 4});
+    }
     if (writeFrames) {
       unsigned char* pae8 = scratch<unsigned char>("tap.pae8", pairs);
       quantiseK<<<blocks(pairs), 256, 0, STREAM>>>(paeF, pae8, pairs, 0.125f);
@@ -741,7 +917,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     std::string base = FRAMES_DIR + "/", id = tag;
     TAP().offer(parts, [&, base, id, mask37, pass](const char* host, const std::vector<size_t>& at) {
       const float* pos = (const float*)(host + at[0]); const float* pl = (const float*)(host + at[1]);
-      const float* tm = (const float*)(host + at[2]);
       std::vector<float> plddt(L);
       for (int i = 0; i < L; ++i) {
         const float* l = pl + i * 50; float mx = -INFINITY; for (int b = 0; b < 50; ++b) mx = std::max(mx, l[b]);
@@ -751,6 +926,15 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       double mean = 0; for (float v : plddt) mean += v / L;
       auto tmScore = [&](bool interface) {
         double best = 0;
+        if (tapGpuRows) {
+          const double* rows = (const double*)(host + at[2]);
+          for (int i = 0; i < L; ++i) {
+            double n = interface ? (double)hInterCount[i] : (double)L;
+            if (n > 0) best = std::max(best, rows[2 * i + (interface ? 1 : 0)] / (n + 1e-8));
+          }
+          return best;
+        }
+        const float* tm = (const float*)(host + at[2]);
         for (int i = 0; i < L; ++i) {
           double sum = 0, n = 0;
           for (int j = 0; j < L; ++j) { if (interface && hAsym[i] == hAsym[j]) continue; sum += tm[(size_t)i * L + j]; n += 1; }
@@ -814,6 +998,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     previous37 = std::move(now);
     return stop;
   };
+  // (Hopper: the triangle attention's P V in half accumulators can overflow - af3.cu, "A SEED GROUP WHOSE ATTENTION OVERFLOWED". The
+  // kernels raise a flag, read here once the passes are done: raised, the fold runs again from its zero recycled state in f32
+  // accumulators. An oracle, --frames and the embeddings, written as the passes run, take f32 accumulators from the start.)
+  fl90::resetJobPvHacc();
+  fl90::PV_HACC_HOLD = !oracle.empty() || writeFrames || saveEmbeddings;
+  for (bool again = true; again;) {
+  again = false;
   for (int pass = 0; pass < passes; ++pass) {
     bool check = pass == 0 && !oracle.empty();
     // The graph captures mask addresses, never RNG state. Refill on the
@@ -839,23 +1030,33 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     printf("test: graph replay pass %d\n", pass);
 #endif
     CK(cudaGraphLaunch(graph, STREAM));
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+    SCRIBBLE_LAST = replayEndsIn;
+#endif
     tapPass(pass);
     if (settled(pass)) break;
   }
   CK(cudaStreamSynchronize(STREAM));
+  if (fl90::pvOverflowed()) {
+    if (tapPasses) TAP().shrink((size_t)64 << 20);     // (the discarded passes' lines out first)
+    fprintf(stderr, "warning: the attention's half-precision accumulators overflowed; folding again with f32 accumulators\n");
+    fl90::PV_HACC_OFF = again = true;
+    if (graph) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; SLOT_CAPTURED.clear(); }
+    CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
+    CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
+    previous37.clear(); lastPassPos->clear(); converged = -1; ran = passes;
+  }
+  }
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
-  // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
-  auto release = [&] {
-    for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
-    if (graph) CK(cudaGraphExecDestroy(graph));
-    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
-  };
+  if (profile && !warm) trace.stop(30);
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
-      float* paeF = scratch<float>("tap.pae", pairs); float* tmF = scratch<float>("tap.tm", pairs);
-      paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 5.f, paeF, tmF);
+      float* tmF = scratch<float>("tap.tm", pairs);          // (the kernels and scratch tapPass will use)
+      if (writeFrames || !LF_AF2_TAP_OPT) paeTmK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 5.f, scratch<float>("tap.pae", pairs), tmF);
+      else tmOnlyK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 5.f, tmF);
+      if (tapGpuRows) tmTapRowsK<<<L, 256, 0, STREAM>>>(tmF, Idev("asym_id"), scratch<double>("tap.tmRows", (size_t)L * 2), L);
     }
     warmStackWeights(t.extraZeros, multimer, monomerTemplates);
     release();
@@ -864,7 +1065,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (AF2_TIGHT) releaseScratch();
     return 0;
   }
-  if (profile) prof::stop(30);
   std::vector<float> pl = download(plddtLogits, (size_t)L * 50);
   std::vector<float> centres(50); for (int b = 0; b < 50; ++b) centres[b] = (b + 0.5f) * 2.f;
   std::vector<float> plddt = expectation(pl, L, 50, centres);
@@ -888,12 +1088,20 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // (on a card short of room the last pass's logits a chunk at a time, each chunk's terms on the device too: they went
     // to the host whole and were softmaxed there, 4.9 s of 9GOC's 1,702-residue fold)
     if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* chunk, size_t r0, size_t r) {
-      paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
-      tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+      if (LF_AF2_FUSE_PAE_TM) {
+        paeTmInterfacePairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, d0, chainOfD, nc, d0sD, pe + r0, tt + r0, ti);
+      } else {
+        paeTmPairsK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, d0, pe + r0, tt + r0);
+        tmInterfaceK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, r, r0, L, chainOfD, nc, d0sD, ti);
+      }
     });
     else {
-      paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
-      tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+      if (LF_AF2_FUSE_PAE_TM) {
+        paeTmInterfacePairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, d0, chainOfD, nc, d0sD, pe, tt, ti);
+      } else {
+        paeTmPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, d0, pe, tt);
+        tmInterfaceK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(paeLogits, pairs, 0, L, chainOfD, nc, d0sD, ti);
+      }
     }
     pae = download(pe, pairs);
     std::vector<double> tm(pairs);
@@ -909,13 +1117,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (RAW_CONFIDENCES) {
     if (AF2_TIGHT || paeLogits == nullptr) {
       fprintf(stderr, "--raw-confidences needs the PAE head's logits whole, which a card this short of room never holds\n");
+      release();
       return 1;
     }
     const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
     const std::vector<float> logits = download(paeLogits, pairs * 64);
     FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
     fwrite(logits.data(), 4, logits.size(), lf);
-    fclose(lf);
+    closeOut(lf, stem + "_pae_logits.f32");
     std::string j = "{\"plddt\": [";
     char b[48];
     for (int i = 0; i < L; ++i) { snprintf(b, sizeof b, "%s%.9g", i ? ", " : "", plddt[i]); j += b; }
@@ -927,7 +1136,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     j += (std::isfinite(iptm) ? std::string(b) : std::string("null")) + "}\n";
     FILE* jf = openOut(stem + "_raw_confidences.json", "w");
     fwrite(j.data(), 1, j.size(), jf);
-    fclose(jf);
+    closeOut(jf, stem + "_raw_confidences.json");
   }
   double mean = 0; for (float v : plddt) mean += v; mean /= L;
   // the PDB
@@ -964,7 +1173,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
         links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
     try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   } else {
   FILE* f = openOut(out, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
@@ -980,24 +1189,38 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
               chain, ri[i] + 1, p[0], p[1], p[2], 1.0, plddt[i], ATOM37[a][0]);
     }
   }
-  fprintf(f, "END\n"); fclose(f);
+  fprintf(f, "END\n"); closeOut(f, out);
   }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
-  writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
-                   chainScores, chainLayout);
+  if (writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
+                       chainScores, chainLayout)) { release(); return 1; }
   printf("mean pLDDT %.2f  pTM %.4f", mean, ptm);
   if (chains) printf("  ipTM %.4f", iptm);
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
   if (RELAX) {
+    if (cifPath(out)) { fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str()); release(); return 1; }
     if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); release(); return 1; }
     const auto r0 = std::chrono::steady_clock::now();
-    std::string text; { FILE* rf = fopen(out.c_str(), "rb"); char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf); }
+    std::string text;
+    {
+      FILE* rf = fopen(out.c_str(), "rb");
+      if (!rf) { fprintf(stderr, "Error: cannot read %s for --relax: %s\n", out.c_str(), strerror(errno)); release(); return 1; }
+      char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf);
+    }
     // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another
     // --multi thread's capture)
-    std::string summary, relaxed; { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary); }
-    const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
-    writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
+    std::string summary, relaxed;
+    try {
+      std::lock_guard<std::recursive_mutex> l(CAPTURE_MU);
+      relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "Error: --relax failed: %s\n", e.what());
+      release();
+      return 1;
+    }
+    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    { FILE* rf = openOut(stem + "_relaxed.pdb", "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, stem + "_relaxed.pdb"); }
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
   release();
@@ -1028,7 +1251,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!dropout.setSeed(argv[i] + 7)) return 1; }
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
-    else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
+    else if (!strncmp(argv[i], "--tolerance=", 12)) { if (!parseTolerance(argv[i] + 12, TOLERANCE)) return 1; }
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
     else if (!strcmp(argv[i], "--relax")) RELAX = true;
@@ -1043,6 +1266,10 @@ static int foldMain(int argc, char** argv) {
   if (!lf::isFloat32ExportOrExit(weights)) { bundleDir = weights; weights.clear(); }
   if (saveEmbeddings && ((embeddingsOnly && RELAX) || TOLERANCE > 0 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
     fprintf(stderr, "embedding export requires one local job with fixed passes and an output prefix\n");
+    return 1;
+  }
+  if (serveDir.empty() && RELAX && cifPath(out)) {
+    fprintf(stderr, "Error: --relax requires PDB output (--out=*.pdb), not mmCIF (%s)\n", out.c_str());
     return 1;
   }
   if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
@@ -1107,7 +1334,7 @@ static int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
-        else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
+        else if (!f.compare(0, 12, "--tolerance=")) { if (!parseTolerance(f.c_str() + 12, TOLERANCE)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--use-dropout") jobDropout.enabled = true;
         else if (!f.compare(0, 7, "--seed=")) { if (!jobDropout.setSeed(f.c_str() + 7)) return 1; }
@@ -1125,19 +1352,27 @@ static int foldMain(int argc, char** argv) {
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
-      int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      int code = 1;
+      try {
+        M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
+        code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+      if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));
       return code;
-    });
+    }, lf::standalone::OWN_QUEUE == serveDir);
     if (IN_MULTI) return 0;
     finish(0);
   }
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = std::string(argv[1]) + "/model.idx", failed = std::string(argv[1]) + "/model.failed";
-    for (int k = 0; access(idx.c_str(), R_OK) != 0; ++k) {
+    for (int k = 0;; ++k) {
+      const bool ended = waitForever && lf::standalone::inputMade();     // (asked first: standalone_api.h)
+      if (access(idx.c_str(), R_OK) == 0) break;
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "af2: the input's export failed\n"); return 1; }
+      if (ended) { fprintf(stderr, "af2: the input %s was removed before it was read\n", idx.c_str()); return 1; }
       if (k > 600000 && !waitForever) { fprintf(stderr, "no %s after ten minutes\n", idx.c_str()); return 1; }
       usleep(1000);
     }
@@ -1158,6 +1393,13 @@ static int foldMain(int argc, char** argv) {
 static int multiMain(int argc, char** argv) {
   std::vector<std::vector<std::string>> groups(1);
   for (int i = 2; i < argc; ++i) { if (!strcmp(argv[i], "::")) groups.emplace_back(); else groups.back().push_back(argv[i]); }
+  // CUPTI records every lane in the process, even if only one asked to be profiled.
+  if (groups.size() > 1)
+    for (const auto& group : groups)
+      if (std::find(group.begin(), group.end(), "--profile") != group.end()) {
+        fprintf(stderr, "af2: --profile needs a single lane, run it separately from --multi\n");
+        return 1;
+      }
   std::vector<std::thread> threads; std::vector<int> codes(groups.size(), 0);
   for (size_t g = 0; g < groups.size(); ++g)
     threads.emplace_back([&, g] {

@@ -18,7 +18,6 @@
 #include "fp8tri.h"
 namespace f8t {
 using F8 = __nv_fp8_e4m3;
-constexpr float XN_SCALE = 16.f;      // the LayerNorm'd rows' e4m3 scale (af2's f8m::XN_SCALE; ESMFold2's rows peak near 5)
 constexpr int C = 256, NC = 16, CH = NC / 2, KS = C / 32;
 __device__ __forceinline__ void cpAsync16(void* dst, const void* src, bool valid) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -49,6 +48,10 @@ __device__ __forceinline__ void mma8f(float* c, const uint32_t* a, uint32_t b0, 
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void mma8h(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+    : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 #else
 #define LF_T8_DEVICE 0
 #endif
@@ -74,7 +77,7 @@ __device__ __forceinline__ void ldA8(uint32_t* xa, const unsigned char* Xs, int 
   ldsm4(xa, Xs + swx(r0 + (lane & 15), ks * 32 + (lane >> 4) * 16));
 }
 // R rows LayerNorm'd into Xs e4m3 at XN_SCALE, a warp a row, eight channels a lane (lane + 32 k)
-template <int R, int WARPS, class PT, class RowOf>
+template <int R, int WARPS, class PT, bool HACC = false, class RowOf>
 __device__ __forceinline__ void ln8Rows(const float* __restrict__ x, RowOf rowOf, const float* __restrict__ scale,
                                         const float* __restrict__ offset, unsigned char* Xs, int warp, int lane) {
   constexpr int K = C / 32, RPW = R / WARPS, B = RPW % 4 == 0 ? 4 : (RPW % 2 == 0 ? 2 : 1);
@@ -107,7 +110,7 @@ __device__ __forceinline__ void ln8Rows(const float* __restrict__ x, RowOf rowOf
 #pragma unroll
       for (int k = 0; k < K; ++k) {
         const int c = lane + 32 * k;
-        const float y = ((v[k] - mean) * inv * sc[k] + of[k]) * XN_SCALE;
+        const float y = ((v[k] - mean) * inv * sc[k] + of[k]) * (HACC ? XN_SCALE_H : XN_SCALE);
         Xs[swx(r, c)] = (unsigned char)__nv_cvt_float_to_fp8(y, __NV_SATFINITE, __NV_E4M3);
       }
     }
@@ -123,7 +126,7 @@ template <int WARPS, int MT, int XROUNDS> constexpr size_t smemOf() {
 // WARPS warps of MT 16-row tiles each; XROUNDS > 1: the rows normed R / XROUNDS at a time beside the stages (each
 // round's warps taking their fragments before the next), as triIn256K's rounds; XROUNDS 1: all the rows at once, the
 // stages and the a/b staging taking their memory afterwards
-template <int WARPS, int MT, int XROUNDS, int MINB, class PT>
+template <int WARPS, int MT, int XROUNDS, int MINB, class PT, bool HACC = false>
 __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
     F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm) {
@@ -171,7 +174,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
   };
   uint32_t xa[MT][KS][4];
   if constexpr (XROUNDS == 1) {
-    ln8Rows<R, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, warp, lane);
+    ln8Rows<R, WARPS, PT, HACC>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, warp, lane);
     __syncthreads();
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
@@ -183,7 +186,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
     issue(stepOf(0), 0);                // (the stages have memory of their own here)
 #pragma unroll 1
     for (int rd = 0; rd < XROUNDS; ++rd) {
-      ln8Rows<XR, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, warp, lane);
+      ln8Rows<XR, WARPS, PT, HACC>(pair, [&](int r) { return pairOf(row0 + rd * XR + r); }, lnScale, lnOffset, Xs, warp, lane);
       __syncthreads();
       if (warp * 16 / XR == rd) {
 #pragma unroll
@@ -207,23 +210,54 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
     __syncthreads();
     if (it + 1 < steps) issue(stepOf(it + 1), st ^ 1);
     const unsigned char *w0 = W0(st), *w1 = W1(st);
-    float p[MT][NC / 8][4] = {}, q[MT][NC / 8][4] = {};
+    float p[MT][NC / 8][4], q[MT][NC / 8][4];
+    if constexpr (HACC) {
+      uint32_t ph[MT][NC / 8][2] = {}, qh[MT][NC / 8][2] = {};
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
-      uint32_t f0[4], f1[4];
-      ldB8(f0, w0, ks, lane); ldB8(f1, w1, ks, lane);
+      for (int ks = 0; ks < KS; ++ks) {
+        uint32_t f0[4], f1[4];
+        ldB8(f0, w0, ks, lane); ldB8(f1, w1, ks, lane);
 #pragma unroll
-      for (int mt = 0; mt < MT; ++mt) {
-        mma8f(p[mt][0], xa[mt][ks], f0[0], f0[1]); mma8f(p[mt][1], xa[mt][ks], f0[2], f0[3]);
-        mma8f(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma8f(q[mt][1], xa[mt][ks], f1[2], f1[3]);
+        for (int mt = 0; mt < MT; ++mt) {
+          mma8h(ph[mt][0], xa[mt][ks], f0[0], f0[1]); mma8h(ph[mt][1], xa[mt][ks], f0[2], f0[3]);
+          mma8h(qh[mt][0], xa[mt][ks], f1[0], f1[1]); mma8h(qh[mt][1], xa[mt][ks], f1[2], f1[3]);
+        }
       }
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < NC / 8; ++nt) {
+          float2 p0 = __half22float2(*reinterpret_cast<const half2*>(&ph[mt][nt][0]));
+          float2 p1 = __half22float2(*reinterpret_cast<const half2*>(&ph[mt][nt][1]));
+          float2 q0 = __half22float2(*reinterpret_cast<const half2*>(&qh[mt][nt][0]));
+          float2 q1 = __half22float2(*reinterpret_cast<const half2*>(&qh[mt][nt][1]));
+          p[mt][nt][0] = p0.x * alpha; p[mt][nt][1] = p0.y * alpha; p[mt][nt][2] = p1.x * alpha; p[mt][nt][3] = p1.y * alpha;
+          q[mt][nt][0] = q0.x * alpha; q[mt][nt][1] = q0.y * alpha; q[mt][nt][2] = q1.x * alpha; q[mt][nt][3] = q1.y * alpha;
+        }
+    } else {
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < NC / 8; ++nt)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) { p[mt][nt][e] = 0.f; q[mt][nt][e] = 0.f; }
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        uint32_t f0[4], f1[4];
+        ldB8(f0, w0, ks, lane); ldB8(f1, w1, ks, lane);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          mma8f(p[mt][0], xa[mt][ks], f0[0], f0[1]); mma8f(p[mt][1], xa[mt][ks], f0[2], f0[3]);
+          mma8f(q[mt][0], xa[mt][ks], f1[0], f1[1]); mma8f(q[mt][1], xa[mt][ks], f1[2], f1[3]);
+        }
+      }
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < NC / 8; ++nt)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) { p[mt][nt][e] *= alpha; q[mt][nt][e] *= alpha; }
     }
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-      for (int nt = 0; nt < NC / 8; ++nt)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) { p[mt][nt][e] *= alpha; q[mt][nt][e] *= alpha; }
     if (gating) {
       const int c0 = 2 * (j - abSteps) * NC;                   // p the first tile's columns, q the second's
       if (!rm.T) {
@@ -318,17 +352,19 @@ size_t triIn8Smem256(int form) {
 template <class K> static void smemOnce(K kernel, bool& done, size_t bytes) {
   if (!done) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes); done = true; }
 }
-void launchTriIn8_256(int form, bool pairBf16, const float* pair, const float* mask, const float* lnScale,
-                      const float* lnOffset, const F8* Wt8, float alpha, F8* a, F8* b, F8* t2, int n, int np, size_t cs, Rect rm,
+void launchTriIn8_256(int form, bool pairBf16, bool hacc, const float* pair, const float* mask, const float* lnScale,
+                      const float* lnOffset, const F8* Wt8, float inv, F8* a, F8* b, F8* t2, int n, int np, size_t cs, Rect rm,
                       cudaStream_t stream) {
-  auto go = [&](auto wtag, auto mtag, auto xtag, auto btag, auto ptag) {
+  auto go = [&](auto wtag, auto mtag, auto xtag, auto btag, auto ptag, auto htag) {
     constexpr int WARPS = decltype(wtag)::value, MT = decltype(mtag)::value, XROUNDS = decltype(xtag)::value, MINB = decltype(btag)::value;
+    constexpr bool HACC = decltype(htag)::value;
     using PT = typename decltype(ptag)::type;
     constexpr int R = 16 * WARPS * MT;
     const size_t smem = smemOf<WARPS, MT, XROUNDS>();
+    const float alpha = inv / (HACC ? XN_SCALE_H : XN_SCALE);
     static thread_local bool done = false;
-    smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT>, done, smem);
-    triIn8K256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
+    smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC>, done, smem);
+    triIn8K256<WARPS, MT, XROUNDS, MINB, PT, HACC><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
       pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm);
   };
   struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
@@ -338,8 +374,15 @@ void launchTriIn8_256(int form, bool pairBf16, const float* pair, const float* m
   };
   using I = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>; using I4 = std::integral_constant<int, 4>;
   using I8 = std::integral_constant<int, 8>; using I16 = std::integral_constant<int, 16>; using I3 = std::integral_constant<int, 3>;
-  if (form == ROUNDS16) types([&](auto pt) { go(I16{}, I{}, I8{}, I{}, pt); });
-  else if (form == WHOLE8) types([&](auto pt) { go(I8{}, I{}, I{}, I2{}, pt); });
-  else types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt); });
+  using F = std::false_type;
+#if !LF_EF2_TRIIN8_H16
+  (void)hacc;
+#endif
+  if (form == ROUNDS16) types([&](auto pt) { go(I16{}, I{}, I8{}, I{}, pt, F{}); });
+  else if (form == WHOLE8) types([&](auto pt) { go(I8{}, I{}, I{}, I2{}, pt, F{}); });
+#if LF_EF2_TRIIN8_H16
+  else if (hacc) types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, std::true_type{}); });
+#endif
+  else types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt, F{}); });
 }
 }  // namespace f8t

@@ -8,6 +8,9 @@
 namespace f8a {
 using F8 = __nv_fp8_e4m3;
 constexpr float XN_SCALE = 16.f, MID_SCALE = 8.f;      // (= fp8kern.cuh's: the LayerNorm'd rows' and the intermediate's e4m3 scales)
+#if LF_PTRANS8H_SM12 || LF_TG_H16_SM12 || (LF_WIDEGEMM80 && (LF_TRANSDOWN_H16_SM12 || LF_GRIDIN_H16_SM12))
+inline unsigned* pvHaccAcquire();   // defined in pairtrack.cuh right after flash.cuh (fl90::pvOvfDev / PV_HACC_*)
+#endif
 struct E4 { const F8* wt = nullptr; float inv = 1.f; };   // (not "W": the weight accessor W(name) is called below)
 __global__ void f8aAbsMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
   float m = 0.f;
@@ -101,8 +104,21 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
 // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
 inline bool transition8(float* x, size_t rows, int C, int I, const std::string& pre) {
   constexpr int WM = 8;
-  if (!on() || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
+  // (--approx only, and never on a B200. Its e4m3 first product pushes pTM up: against the f16 kernel, OpenBind-0 on an L40S,
+  // three seeds, +0.015 over ten mid-confidence FoldBench proteins (up in 9) and +0.007 over ten more (up in 8). The f16
+  // kernel costs an L40S 1-2% of a fold; on a B200 its own (pair_tc5.cuh) is the faster of the two: OpenBind-0 at 1,000 tokens
+  // 3,338 -> 3,066 ms, five passes)
+  if (!on() || !haccAllowed() || ccMajor() == 10 || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
   const E4& w1 = weight(pre + ".transition1#8", Wh(pre + ".transition1"), C, 2 * I);     // [2 I][C]: a's rows then b's
+#if LF_PTRANS8H_SM12 && !LF_PAIR_FP16
+  if (lfmath::allowApprox() && ((LF_HACC_SM89 && ccOf() == 89) || ccOf() == 120 || ccOf() == 121) && fitsSmem(transition8hSmem()) && transition8hReady()) {
+    if (unsigned* ovf = pvHaccAcquire()) {
+      launchTransition8h(PAIR16, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                         w1.wt, Wh(pre + ".transition2"), rows, I, w1.inv / XN_SCALE_H, ovf, STREAM);
+      return true;
+    }
+  }
+#endif
   launchTransition8(PAIR16, WM, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1.wt, Wh(pre + ".transition2"), rows, I,
                     w1.inv / XN_SCALE, STREAM);
   return true;

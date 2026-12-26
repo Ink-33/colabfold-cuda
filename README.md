@@ -26,7 +26,7 @@ authors' documented speed options, and Anthropic's kit where it covers the model
 
 | Command | What it runs | Source and reference |
 |---|---|---|
-| `./cf-af3` | AlphaFold 3 and ten models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1, Helico (contact-conditioned, from `cf-mfold`'s contacts). Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
+| `./cf-af3` | AlphaFold 3 and fourteen models built on it: Boltz-2, Chai-1, Protenix-2, Protenix-v1, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, OpenFold3, Mol-1, HelixFold3 (**non-commercial** (NC-SA)), Helico (contact-conditioned, from `cf-mfold`'s contacts), Nucleo (for RNA; from a checkpoint you convert). Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
 | `./cf-af2` | AlphaFold 2: the five monomer models and the five multimer models | [`af2/`](af2/README.md) |
 | `./cf-ef2` | ESMFold2: a fold from the sequence alone, no alignment (fast models on ESM-C 600M and 300M, and the released models on ESM-C 6B, with their 2.1 releases) | [`ef2/`](ef2/README.md) |
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
@@ -37,7 +37,7 @@ authors' documented speed options, and Anthropic's kit where it covers the model
 | `grad/train-boltz2`* | Training (experimental): Boltz-2's own recipe, its structure and confidence stages | [`grad/`](grad/README.md) |
 | `grad/train-protenix`* | Training (experimental): Protenix's own recipe for Protenix-2 | [`grad/`](grad/README.md) |
 | `cf-af2 --relax` | AlphaFold 2's amber relax on the GPU; also an OpenMM plugin for molecular dynamics (omm) | [`omm/`](omm/README.md) |
-| `./cf-plm` | Per-residue states from ESM-C, ESM2 and ESM3 Small Open | [`plm/`](plm/README.md) |
+| `./cf-plm` | Per-residue states from ESM-C, ESM2 and ESM3 Small Open, plus sparse autoencoder features from ESM-C | [`plm/`](plm/README.md) |
 | | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
 
 `build.sh` builds the `cf-` commands into the top of the checkout. The starred training commands, omm's
@@ -120,14 +120,17 @@ that once:
   ```
 
   `./cf-af2 --batch=lines.txt --model=model_1_multimer_v3` folds them on one warm process, each line featurised
-  while the ones before it fold. Each output is byte-identical to folding that line alone. A line that cannot be
-  read or featurised is reported by its line number and skipped; the rest fold, and the batch exits 1.
+  while the ones before it fold (a few lines ahead at most, each line's input removed once it is folded). Each output
+  is byte-identical to folding that line alone. A line that cannot be read or featurised is reported by its line
+  number and skipped; the rest fold, and the batch exits 1. `--frames` goes on the lines it is for, a folder each.
 - `--serve=<dir>` stays up with the model's weights on the device. Each `./cf-<port> --server=<dir> --job=...
   --out=...` then featurises its input, hands it to the server, waits, and exits with the server's status: about 0.1-0.4 s a
   command for a small protein, and byte-identical to a cold fold.
 - A batch line and a served job may set the same settings: the ones that change a fold but not the loaded model
   (`--seed`, `--steps`, `--samples`, `--recycles`, sampler flags and the like - each port's `--help` lists its own).
-  Anything else, another model or precision, or a server of another port is refused by name.
+  Anything else, another model or precision, or a server of another port is refused by name. A served job's
+  `--no-fp8` (or BioEmu2's `--fp8`) is taken where the server already folds that way and refused otherwise; the
+  server's own `--seed` is every job's that names none, over the job's `modelSeeds`, as in a single fold.
 
 ## Speed
 
@@ -157,7 +160,8 @@ FP8 form. It is float32 arithmetic, not bit-for-bit IEEE: af3 and af2 are built 
 its ESM-C tower in f16; on the int8 weights it computes on the quantised values.) On a
 card with FP8 tensor instructions (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where these forms
 measured slower) the default also takes FP8 forms of the largest matrix products, an approximation `--no-fp8` turns
-off; without them a fold is the one an A100 makes. What differs is the weights and that FP8 default:
+off; without them a fold is the one an A100 makes. On a Hopper card, and on an A100 for `cf-af3` and ESMFold2-Fast, `--fp8`
+asks for 8-bit forms (FP8 there, INT8 on the A100). What differs is the weights and that FP8 default:
 
 | Command | Weights (af3-any-model's, unless noted) | FP8 by default |
 |---|---|---|
@@ -197,9 +201,14 @@ research:
   [OpenDDE-v2 Community License](https://huggingface.co/sokrypton/af3-any-model/blob/main/opendde/LICENSE-OpenDDE-v2.md):
   free for research and internal use; **running it as a service for others needs prior notice to Aureka**
   (ai@aureka.com). Its converted weights carry that licence and a notice of what the conversion changed.
+- **HelixFold3** (`--model=helixfold3`) is Baidu PaddleHelix's, **non-commercial** (NC-SA): its code and weights are
+  licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike terms that also forbid incorporating
+  it into unauthorised automated systems (screening or design workflows).
 - **BioEmu2** is Microsoft's (MIT), and **MSA Pairformer** its authors' (a modified MIT licence; its weights are not
   redistributed: you export them, see [`msap/README.md`](msap/README.md)).
-- **The other models** - Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1,
+- **Nucleo** (`--model=nucleo1`, `nucleo_post_casp`) is Apache-2.0. af3-any-model publishes no blob of it yet: `cf-af3`
+  reads one converted from its checkpoint (`--weights=<dir>`).
+- **The other models** - Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, OpenFold3, Mol-1,
   ESMFold2 and the ESM-C and ESM2 language models, and Synthyra's ESMFold2 confidence head - keep the licence of
   their own release; check each one's repository or model card before use beyond research.
 

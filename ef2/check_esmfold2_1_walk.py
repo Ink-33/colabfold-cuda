@@ -32,14 +32,14 @@ def parse_walk(lines):
 
 def verify_esmfold2_1_walk():
   driver = DRIVER_SRC.read_text()
-  assert not re.search(
-      r'base\s*==\s*"esmfold2"\s*\|\|\s*base\s*==\s*"esmfold2_1"', driver
-  ), f"{DRIVER_SRC}: esmfold2_1 must not alias walk_esmfold2() (meta/loops=3)"
-  assert not re.search(
-      r'base\s*==\s*"esmfold2_fast"\s*\|\|\s*base\s*==\s*"esmfold2_1_fast"', driver
-  ), f"{DRIVER_SRC}: esmfold2_1_fast must not alias walk_esmfold2_fast() (meta/loops=3)"
-  assert "is_known_esmfold2_base(" in driver, f"{DRIVER_SRC}: expected is_known_esmfold2_base() guard"
-  assert "walk_esmfold2_for_base(" in driver, f"{DRIVER_SRC}: expected walk_esmfold2_for_base() dispatch"
+  if re.search(r'base\s*==\s*"esmfold2"\s*\|\|\s*base\s*==\s*"esmfold2_1"', driver):
+    raise AssertionError(f"{DRIVER_SRC}: esmfold2_1 must not alias walk_esmfold2() (meta/loops=3)")
+  if re.search(r'base\s*==\s*"esmfold2_fast"\s*\|\|\s*base\s*==\s*"esmfold2_1_fast"', driver):
+    raise AssertionError(f"{DRIVER_SRC}: esmfold2_1_fast must not alias walk_esmfold2_fast() (meta/loops=3)")
+  if "is_known_esmfold2_base(" not in driver:
+    raise AssertionError(f"{DRIVER_SRC}: expected is_known_esmfold2_base() guard")
+  if "walk_esmfold2_for_base(" not in driver:
+    raise AssertionError(f"{DRIVER_SRC}: expected walk_esmfold2_for_base() dispatch")
 
   cpp = f"""#include <cassert>
 #include <iostream>
@@ -104,16 +104,19 @@ int main() {{
   for base_name, v21_name in (("esmfold2", "esmfold2_1"), ("esmfold2_fast", "esmfold2_1_fast")):
     base_meta, base_body = parse_walk(walks[base_name])
     v21_meta, v21_body = parse_walk(walks[v21_name])
-    assert base_meta["meta/loops"] == "3", (base_name, base_meta["meta/loops"])
-    assert base_meta["meta/samplerSteps"] == "14", (base_name, base_meta["meta/samplerSteps"])
-    assert v21_meta["meta/loops"] == "20", (v21_name, v21_meta["meta/loops"])
-    assert int(v21_meta["meta/loops"]) + 1 == 21
-    assert v21_meta["meta/samplerSteps"] == "68", (v21_name, v21_meta["meta/samplerSteps"])
+    for name, meta, loops, steps in ((base_name, base_meta, "3", "14"), (v21_name, v21_meta, "20", "68")):
+      if meta.get("meta/loops") != loops or meta.get("meta/samplerSteps") != steps:
+        raise AssertionError(f"{name}: expected meta/loops={loops} and meta/samplerSteps={steps}, got {meta}")
+    if v21_meta.keys() != base_meta.keys():
+      raise AssertionError(f"{v21_name}: metadata keys differ from {base_name}")
     for k, v in base_meta.items():
-      if k not in ("meta/loops", "meta/samplerSteps"):
-        assert v21_meta[k] == v, (v21_name, k, v21_meta[k], v)
-    assert set(v21_meta.keys()) == set(base_meta.keys())
-    assert v21_body == base_body, f"{v21_name}: tensor walk diverged from {base_name}"
+      if k not in ("meta/loops", "meta/samplerSteps") and v21_meta[k] != v:
+        raise AssertionError((v21_name, k, v21_meta[k], v))
+    # The body includes shape metadata, so require at least one tensor instruction.
+    if not any(line.split()[0] in ("b", "p", "z", "c") for line in base_body):
+      raise AssertionError(f"{base_name}: no tensor instructions")
+    if v21_body != base_body:
+      raise AssertionError(f"{v21_name}: tensor walk diverged from {base_name}")
     reports.append(dict(
         model=v21_name,
         meta_loops=int(v21_meta["meta/loops"]),
@@ -127,7 +130,8 @@ int main() {{
 
 def test_esmfold2_1_walk_metadata_and_dispatch():
   reports = verify_esmfold2_1_walk()
-  assert len(reports) == 2
+  if len(reports) != 2:
+    raise AssertionError("expected both ESMFold2.1 walks")
 
 
 if __name__ == "__main__":

@@ -6,20 +6,25 @@
 #include <cupti.h>
 #include <cxxabi.h>
 #include <dlfcn.h>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace prof {
 inline CUptiResult (*getNextRecord)(uint8_t*, size_t, CUpti_Activity**) = nullptr;
 inline CUptiResult (*registerCallbacks)(CUpti_BuffersCallbackRequestFunc, CUpti_BuffersCallbackCompleteFunc) = nullptr;
 inline CUptiResult (*enable)(CUpti_ActivityKind) = nullptr;
+inline CUptiResult (*disable)(CUpti_ActivityKind) = nullptr;
 inline CUptiResult (*flushAll)(uint32_t) = nullptr;
 inline std::map<std::string, std::pair<double, int>> byName;   // name -> (ns, calls)
 inline std::vector<std::pair<uint64_t, uint64_t>> intervals;
 inline double summed = 0;
 inline size_t untimed = 0;
 inline CUptiResult (*getDropped)(CUcontext, uint32_t, size_t*) = nullptr;
+inline std::mutex records;
 inline bool on = false, partial = false;
 inline void CUPTIAPI bufferRequested(uint8_t** buffer, size_t* size, size_t* maxRecords) {
   *size = 8 << 20; *buffer = (uint8_t*)aligned_alloc(8, *size); *maxRecords = 0;
@@ -32,13 +37,20 @@ inline std::string shortName(const char* mangled) {
   return p == std::string::npos ? n : n.substr(0, p);
 }
 inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_t, size_t validSize) {
+  std::lock_guard<std::mutex> lock(records);
+  // Demangle once per distinct symbol in this buffer. Own the keys since CUPTI
+  // supplies the strings. Overloads can share a short name and hence a counter.
+  std::map<std::string, decltype(byName)::mapped_type*, std::less<>> counters;
   CUpti_Activity* record = nullptr;
   CUptiResult status;
   while ((status = getNextRecord(buffer, validSize, &record)) == CUPTI_SUCCESS) {
     if (record->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL || record->kind == CUPTI_ACTIVITY_KIND_KERNEL) {
       auto* k = (CUpti_ActivityKernel5*)record;
       if (!on) continue;
-      auto& e = byName[shortName(k->name)];
+      const std::string_view symbol(k->name);
+      auto it = counters.find(symbol);
+      if (it == counters.end()) it = counters.emplace(symbol, &byName[shortName(k->name)]).first;
+      auto& e = *it->second;
       ++e.second;
       // CUPTI uses (0, 0) for an unavailable timestamp. Count the call without extending the span.
       const uint64_t start = k->start, end = k->end;
@@ -51,7 +63,7 @@ inline void CUPTIAPI bufferCompleted(CUcontext, uint32_t, uint8_t* buffer, size_
   if (on && status != CUPTI_ERROR_MAX_LIMIT_REACHED) partial = true;
   free(buffer);
 }
-inline void init() {
+inline void registerActivity() {
   // the CUPTI of the toolkit this was compiled with (12 here, 13 on Colab): its activity records are read through that
   // toolkit's own struct layouts, which another major version need not keep
   const std::string name = "libcupti.so." + std::to_string(CUDART_VERSION / 1000);
@@ -61,23 +73,59 @@ inline void init() {
   getNextRecord = (decltype(getNextRecord))dlsym(lib, "cuptiActivityGetNextRecord");
   registerCallbacks = (decltype(registerCallbacks))dlsym(lib, "cuptiActivityRegisterCallbacks");
   enable = (decltype(enable))dlsym(lib, "cuptiActivityEnable");
+  disable = (decltype(disable))dlsym(lib, "cuptiActivityDisable");
   flushAll = (decltype(flushAll))dlsym(lib, "cuptiActivityFlushAll");
   getDropped = (decltype(getDropped))dlsym(lib, "cuptiActivityGetNumDroppedRecords");
-  if (!getNextRecord || !registerCallbacks || !enable || !flushAll) { fprintf(stderr, "--profile: this CUPTI lacks the activity API\n"); lfExit(1); }
-  registerCallbacks(bufferRequested, bufferCompleted);
-  enable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+  if (!getNextRecord || !registerCallbacks || !enable || !disable || !flushAll) { fprintf(stderr, "--profile: this CUPTI lacks the activity API\n"); lfExit(1); }
+  if (registerCallbacks(bufferRequested, bufferCompleted) != CUPTI_SUCCESS) {
+    fprintf(stderr, "--profile: CUPTI callback registration failed\n"); lfExit(1);
+  }
 }
-inline void start() {
-  partial = flushAll(0) != CUPTI_SUCCESS;
-  // Reading the global counter resets it. Discard drops before this profiling window.
-  size_t ignored = 0;
-  if (getDropped && getDropped(nullptr, 0, &ignored) != CUPTI_SUCCESS) partial = true;
-  byName.clear(); intervals.clear(); summed = 0; untimed = 0; on = true;
+inline void init() {
+  static std::once_flag once;
+  std::call_once(once, registerActivity);
 }
-inline void stop(int top = 25) {
+
+// The callers profile one region at a time. Ignoring a callback does not stop
+// CUPTI from tracing the rest of the process, including later unprofiled --serve jobs.
+struct Window {
+  Window() = default;
+  Window(const Window&) = delete;
+  Window& operator=(const Window&) = delete;
+  ~Window() { if (active) close(); }  // also on early return or a recoverable job error
+
+  void start() {
+    if (active) return;  // group zero can be retried
+    // Never hold records across a CUPTI call that can deliver buffers.
+    // Flush a previous aborted request and reset the drop counter while off.
+    bool failed = flushAll(0) != CUPTI_SUCCESS;
+    size_t ignored = 0;
+    if (getDropped && getDropped(nullptr, 0, &ignored) != CUPTI_SUCCESS) failed = true;
+    if (enable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) != CUPTI_SUCCESS) {
+      fprintf(stderr, "--profile: CUPTI kernel tracing failed to start\n"); lfExit(1);
+    }
+    std::lock_guard<std::mutex> lock(records);
+    byName.clear(); intervals.clear(); summed = 0; untimed = 0; partial = failed;
+    on = active = true;
+  }
+  void stop(int top = 25);
+
+ private:
+  bool active = false;
+  void close() {
+    if (disable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) != CUPTI_SUCCESS) {
+      fprintf(stderr, "--profile: CUPTI kernel tracing failed to stop\n"); lfExit(1);
+    }
+    std::lock_guard<std::mutex> lock(records);
+    on = active = false;
+  }
+};
+inline void Window::stop(int top) {
+  if (!active) return;
   CK(cudaDeviceSynchronize());
-  if (flushAll(0) != CUPTI_SUCCESS) partial = true;
-  on = false;
+  const bool failed = flushAll(0) != CUPTI_SUCCESS;
+  close();
+  if (failed) partial = true;
   size_t dropped = 0;
   if (getDropped && getDropped(nullptr, 0, &dropped) != CUPTI_SUCCESS) partial = true;
   if (partial) fprintf(stderr, "--profile: partial trace due to a CUPTI activity error\n");
@@ -92,6 +140,7 @@ inline void stop(int top = 25) {
     last = end;
   }
   const double span = intervals.empty() ? 0 : (double)(last - intervals.front().first);
+  if (rows.empty()) fprintf(stderr, "--profile: no kernel records received\n");
   if (untimed) fprintf(stderr, "--profile: skipped timing for %zu kernel calls without valid timestamps\n", untimed);
   if (span)
     printf("GPU kernel time %.1f ms over a %.1f ms span (%.0f%% busy):\n", summed / 1e6, span / 1e6, 100. * covered / span);

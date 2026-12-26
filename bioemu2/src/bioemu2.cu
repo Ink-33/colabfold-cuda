@@ -24,6 +24,8 @@
 #include <chrono>
 #include <unistd.h>
 
+#include "scope_guard.h"
+
 using namespace be2;
 
 static inline double ms(std::chrono::steady_clock::time_point t0) {
@@ -136,6 +138,18 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   const size_t per = (size_t)N * 3;
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
   float* dx = dalloc(per * batch); float* dd = dalloc(per * batch);
+  auto freeBatch = onExit([&] {
+    const bool unwinding = std::uncaught_exceptions() > 0;
+    const cudaError_t se = cudaStreamSynchronize(STREAM);
+    if (!unwinding) CK(se);
+    for (float** p : {&dx, &dd}) {
+      if (*p) {
+        const cudaError_t fe = cudaFree(*p);
+        *p = nullptr;
+        if (!unwinding) CK(fe);
+      }
+    }
+  });
   std::vector<float> hx(per * batch), hd(per * batch);
   double denoiseMs = 0;
   Denoise denoiser = [&](const Particles& xs, double sigma, const Particles*) {
@@ -159,6 +173,10 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     double vjpMs = 0;
     size_t held = 0;
     Denoiser de = exact ? exact() : Denoiser{};
+    auto freeFkc = onExit([&] {
+      be2vjp::ARENA.release();
+      if (exact) freeDenoiser(de);
+    });
     const Denoiser& dv = exact ? de : d;
     DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles*, double tHat) {
       auto t0 = std::chrono::steady_clock::now();
@@ -166,6 +184,16 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
       const StepParams prm = stepParameters(tHat, specs);
       const std::vector<double> ones(specs.size(), 1.0);
       float* xd = dalloc(per);
+      auto freeXd = onExit([&] {
+        const bool unwinding = std::uncaught_exceptions() > 0;
+        const cudaError_t se = cudaStreamSynchronize(STREAM);
+        if (!unwinding) CK(se);
+        if (xd) {
+          const cudaError_t fe = cudaFree(xd);
+          xd = nullptr;
+          if (!unwinding) CK(fe);
+        }
+      });
       std::vector<float> hxf(per);
       for (size_t p = 0; p < xs.size(); ++p) {
         for (size_t i = 0; i < per; ++i) hxf[i] = (float)xs[p][i];
@@ -183,7 +211,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
         r.gs.push_back(v.gs);
         held = std::max(held, v.bytes);
       }
-      CK(cudaFree(xd));
       vjpMs += ms(t0);
       return r;
     };
@@ -194,9 +221,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     printf("steered (edm_fkc, %zu potentials): the denoiser and its VJP %.1f ms (%.2f GB a tape), the host %.1f ms%s\n",
            specs.size(), vjpMs, held / 1e9, ms(t0) - vjpMs,
            nonFinite >= 0 ? (", a NON-FINITE weight from step " + std::to_string(nonFinite)).c_str() : "");
-    be2vjp::ARENA.release();
-    if (exact) freeDenoiser(de);
-    CK(cudaFree(dx)); CK(cudaFree(dd));
     std::vector<float> fmask(mask.begin(), mask.end());
     std::vector<std::vector<float>> out;
     for (auto& v : x) { std::vector<float> f(v.begin(), v.end()); centreMasked(f, fmask); out.push_back(f); }
@@ -205,14 +229,13 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   SteerSettings so;
   so.steps = ss.steps; so.stepScale = ss.stepScale; so.noiseScale = ss.noiseScale; so.gamma0 = ss.gamma0; so.gammaMin = ss.gammaMin;
   so.resamplingInterval = o.sampler == "edm_fk" ? 3 : 0;
+  auto resetSteerTimes = onExit([&] { STEER_TIMES = {}; });
   auto t0 = std::chrono::steady_clock::now();
   Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs);
   const double total = ms(t0);
   printf("steered (%s, %zu potentials): the denoiser %.1f ms, the host %.1f ms (FK energies %.1f, guidance %.1f,"
          " realignment %.1f)\n", o.sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
-  STEER_TIMES = {};
-  CK(cudaFree(dx)); CK(cudaFree(dd));
   std::vector<float> fmask(mask.begin(), mask.end());
   std::vector<std::vector<float>> out;
   for (auto& v : x) {
@@ -270,11 +293,11 @@ static void writeConfidences(const std::string& dir, const std::string& pdb, int
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < n; ++i) fprintf(f, "%s%d", i ? ", " : "", (int)res[i].num);
   fprintf(f, "],\n \"note\": \"BioEmu2 has no confidence head: pLDDT, PAE and pTM are not predicted\"}\n");
-  fclose(f);
+  closeOut(f, stem + "_confidences.json");
   f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{\"ptm\": null, \"iptm\": null, \"mean_plddt\": null, \"ranking_score\": null,"
              " \"note\": \"BioEmu2 has no confidence head\"}\n");
-  fclose(f);
+  closeOut(f, stem + "_summary_confidences.json");
 }
 
 // the contact map: the softmax mass of the first bins of each pair's 64 (Boltz's, over 2-22 A), up to 8 A
@@ -476,19 +499,25 @@ static int foldInput(const Opts& given) {
     double w = 0; for (auto& [k, v] : worst) w = std::max(w, v);
     printf("worst stage relRMS %.3e\n", w);
   }
+  auto cleanup = [&] {
+    freeDenoiser(d);
+    for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
+    sInputs = s = z = nullptr;
+    releaseScratch();
+  };
   if (o.samples > 0) {
     t0 = std::chrono::steady_clock::now();
     SamplerSettings ss; ss.steps = o.steps;
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); return 1; }
+      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); cleanup(); return 1; }
       try {
         out = steeredFold(d, ss, o, o.samples, FAST_PATH ? std::function<Denoiser()>([&] {
           return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
-        freeDenoiser(d);
+        cleanup();
         return 1;
       }
     } else if (chain) {
@@ -502,12 +531,21 @@ static int foldInput(const Opts& given) {
     memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     const std::string stem = stemOf(o.out);
-    for (size_t k = 0; k < out.size(); ++k) {
-      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
-      try { writeStructure(o.dir, path, out[k]); }   // (a structure it cannot write: named, and the job ends - #6)
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    auto freeJob = [&]() {
+      freeDenoiser(d);
+      for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
+      releaseScratch();
+    };
+    try {
+      for (size_t k = 0; k < out.size(); ++k) {
+        std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
+        writeStructure(o.dir, path, out[k]);
+      }
+      writeConfidences(o.dir, o.out, T, contacts);
+    } catch (const std::exception& e) {
+      freeJob();
+      lfFailJob(std::string("Error: ") + e.what());
     }
-    writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
   freeDenoiser(d);
@@ -522,7 +560,7 @@ static int foldInput(const Opts& given) {
 static int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, o.seed)) return -1; o.seedGiven = true; }
-  else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
+  else if (!f.compare(0, 8, "--steps=")) { if (!lf::intFlag("--steps", f.c_str() + 8, o.steps, 2, 100000)) return -1; }
   else if (!f.compare(0, 10, "--samples=")) {
     if (f == "--samples=0") o.samples = 0;
     else if (!lf::samplesFlag(f.c_str() + 10, o.samples)) return -1;
@@ -530,7 +568,7 @@ static int flagInto(const std::string& f, Opts& o) {
   }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
   else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
-  else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
+  else if (!f.compare(0, 9, "--passes=")) { if (!lf::intFlag("--passes", f.c_str() + 9, o.passes, 1, 1000)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
   // (the worker's protocol asks every port to stream what it has: BioEmu2 has no intermediate result, so nothing is
@@ -602,18 +640,26 @@ static int foldMain(int argc, char** argv) {
       }
       if (!optsValid(j)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input);
-      int code = foldInput(j);
+      int code = 1;
+      try {
+        M.load(input);
+        code = foldInput(j);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+      if (code) releaseScratch();   // (a job that failed: a finished one's buffers are kept warm for the next)
       forgetEntries(M.unload(seg));
       return code;
-    });
+    }, lf::standalone::OWN_QUEUE == serveDir);
     finish(0);
   }
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = o.dir + "/model.idx", failed = o.dir + "/model.failed";
-    for (int k = 0; access(idx.c_str(), R_OK) != 0; ++k) {
+    for (int k = 0;; ++k) {
+      const bool ended = waitForever && lf::standalone::inputMade();     // (asked first: standalone_api.h)
+      if (access(idx.c_str(), R_OK) == 0) break;
       if (access(failed.c_str(), F_OK) == 0) { fprintf(stderr, "bioemu2: the input's export failed\n"); finish(1); }
+      if (ended) { fprintf(stderr, "bioemu2: the input %s was removed before it was read\n", idx.c_str()); finish(1); }
       if (k > 600000 && !waitForever) { fprintf(stderr, "no %s after ten minutes\n", idx.c_str()); finish(1); }
       usleep(1000);
     }

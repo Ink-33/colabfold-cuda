@@ -13,8 +13,8 @@
              its own cold fold: what a fresh process cannot see (state one job leaves the next).
   batch    - the fold cases again as one --batch, with a line that cannot be read among them: each held to its
              own cold fold, the broken line reported by its number and skipped, the batch exiting 1 (served.py).
-  samples  - --samples=N on a chain and a complex: sample 0 byte for byte the one-sample fold (PDB and both JSONs),
-             --out the best sample, sample 1 the same at N = 2 and 3; then N = 3 on a resident server and in a
+  samples  - --samples=N on a chain and a complex: sample 0 the one-sample fold and sample 1 the same at N = 2 and 3, both to
+             rounding (one batch: cuBLAS picks by its rows), --out the best sample byte for byte; then N = 3 on a resident server and in a
              --batch, each held to its cold N = 3 fold (served.py).
 
     python3 ef2/gate.py                 # both arms against the baseline
@@ -24,7 +24,9 @@
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
+from decimal import Decimal
 import json
+import math
 import os
 import re
 import subprocess
@@ -58,7 +60,7 @@ else:   # (this card's own baseline, else the A100's: gate_baseline.py cuda_base
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
-TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT = 0.05, 0.01, 0.5
+TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT, TOL_PTM = 0.05, 0.01, 0.5, 0.01
 # atoms, and the Evoformer's pair (the seam a kernel change reaches first): on an unconverged fold
 # (1BRS from its sequences, pLDDT 36) the structure module turns a 3e-4 change in its input into
 # 4e-3 in its atoms, so atoms alone cannot tell a reordered sum from a defect there
@@ -105,31 +107,55 @@ def run_fold(name, inputs, ref, codes=None):
         os.remove(pdb)
     p = subprocess.run([os.path.join(REPO, "cf-ef2"), f"--out={pdb}", *inputs], capture_output=True, text=True)
     text = p.stdout + p.stderr
-    m = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text)
+    m = re.search(r"mean pLDDT ([\d.]+)\s+pTM (\S+)", text)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
+    if not re.fullmatch(r"\d+(?:\.\d+)?", m.group(2)):
+        return {"error": f"invalid pTM {m.group(2)}"}
     rmsd = None
     if ref:
         s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
                            capture_output=True, text=True)
-        r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
+        stext = (s.stdout + s.stderr).strip()
+        r = re.search(r"CA RMSD ([\d.]+) A", s.stdout) if s.returncode == 0 else None
         if not r:
-            return {"error": "unscored: " + (s.stdout + s.stderr).strip().splitlines()[-1]}
+            msg = stext.splitlines()[-1] if stext else f"exit {s.returncode}"
+            return {"error": "unscored: " + msg}
         rmsd = float(r.group(1))
     timing = re.search(r"sampler ([\d.]+) ms", text)
     got = {"rmsd": rmsd, "plddt": float(m.group(1)), "ptm": m.group(2), "ms": float(timing.group(1)) if timing else None}
     if codes:
-        b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
+        b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes],
+                           capture_output=True, text=True)
+        if b.returncode:
+            btext = (b.stdout + b.stderr).strip()
+            msg = btext.splitlines()[-1] if btext else f"exit {b.returncode}"
+            return {"error": "bonds: " + msg}
         for cls in ("ligand", "nucleic"):
-            v = re.search(cls + r" ([\d.]+)", b)
+            v = re.search(cls + r" ([\d.]+)", b.stdout)
             if v: got[cls] = float(v.group(1))
     if name == "kras-sotorasib":           # the declared covalent bond, Cys12 SG to the ligand's C25
         atoms = {}
-        for line in open(pdb):
-            if line.startswith(("ATOM", "HETATM")):
-                key = ("SG" if line[17:20] == "CYS" and int(line[22:26]) == 12 and line[12:16].strip() == "SG" else
-                       "C25" if line.startswith("HETATM") and line[12:16].strip() == "C25" else None)
-                if key: atoms[key] = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+        with open(pdb) as f:
+            for line in f:
+                if line.startswith(("ATOM", "HETATM")):
+                    try:
+                        resseq = int(line[22:26])
+                    except ValueError:
+                        resseq = None
+                    key = ("SG" if line[17:20] == "CYS" and resseq == 12 and line[12:16].strip() == "SG" else
+                           "C25" if line.startswith("HETATM") and line[12:16].strip() == "C25" else None)
+                    if key:
+                        try:
+                            coords = [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+                        except ValueError:
+                            return {"error": f"covalent bond atom {key} has invalid coordinates"}
+                        if not all(math.isfinite(c) for c in coords):
+                            return {"error": f"covalent bond atom {key} has non-finite coordinates"}
+                        atoms[key] = coords
+        missing = [k for k in ("SG", "C25") if k not in atoms]
+        if missing:
+            return {"error": f"missing covalent bond atom(s): {', '.join(missing)}"}
         got["covalent"] = round(sum((a - b) ** 2 for a, b in zip(atoms["SG"], atoms["C25"])) ** 0.5, 2)
     return got
 
@@ -146,9 +172,15 @@ def run_oracle(data, fast):
     text = p.stdout + p.stderr
     got = {}
     for seam in ORACLE_SEAMS:
-        m = re.search(re.escape(seam) + r"\s+relRMS ([\d.e+-]+)", text)
+        m = re.search(re.escape(seam) + r"\s+relRMS (\S+)", text)
         if m:
-            got[seam] = float(m.group(1))
+            try:
+                val = float(m.group(1))
+            except ValueError:
+                return None, f"{seam}: invalid relRMS {m.group(1)}"
+            if not math.isfinite(val) or val < 0:
+                return None, f"{seam}: invalid relRMS {m.group(1)}"
+            got[seam] = val
     if p.returncode or len(got) != len(ORACLE_SEAMS):
         return None, text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"
     return got, None
@@ -197,12 +229,31 @@ def samples_arm():
     same = lambda a, b: all(os.path.exists(x) and os.path.exists(y) and open(x, "rb").read() == open(y, "rb").read()
                             for x, y in zip(side(a), side(b)))
     sample = lambda pdb, k: pdb[:-4] + f"_sample{k}.pdb"
+    # the samples are one batch, and cuBLAS picks its kernels by the batch's rows: across N a sample moves by rounding
+    # (0.02 - 0.06 A over 200 - 1,000 tokens, 0.17 on 6MRR, whose samples are 0.04 - 1.0 A from --f32's), where a served or
+    # batched fold keeps every byte
+    def near(a, b, rmsd=0.3, plddt=0.3):
+        rows = [[(l[12:26], [float(l[30 + 8 * i:38 + 8 * i]) for i in range(3)], float(l[60:66]))
+                 for l in open(f) if l.startswith(("ATOM", "HETATM"))] for f in (a, b)]
+        if not rows[0] or [x[0] for x in rows[0]] != [x[0] for x in rows[1]]: return False
+        if not all(os.path.exists(f) and os.path.getsize(f) for x in (a, b) for f in side(x)): return False
+        n = len(rows[0])
+        d2 = sum((p - q) ** 2 for x, y in zip(*rows) for p, q in zip(x[1], y[1])) / n
+        d, dp = d2 ** 0.5, sum(abs(x[2] - y[2]) for x, y in zip(*rows)) / n
+        if not (d <= rmsd and dp <= plddt): print(f"  {os.path.basename(a)} / {os.path.basename(b)}: {d:.3f} A, pLDDT {dp:.3f} an atom")
+        return d <= rmsd and dp <= plddt
     cases = [c for c in fold_cases() if c[0] in SAMPLES_CASES]
     cold3 = {}
     for name, inputs, _ in cases:
         outs = {}
         for n in (1, 2, 3):
             pdb = os.path.join(TMP, f"{name}-samples{n}.pdb")
+            stale = list(side(pdb))
+            for k in range(n):
+                stale.extend(side(sample(pdb, k)))
+            for f in stale:
+                if os.path.exists(f):
+                    os.remove(f)
             p = subprocess.run([os.path.join(REPO, "cf-ef2"), f"--out={pdb}", *inputs, f"--samples={n}"],
                                capture_output=True, text=True)
             outs[n] = (pdb, p.stdout + p.stderr, p.returncode)
@@ -210,9 +261,9 @@ def samples_arm():
         if not bad:
             one, three, two = outs[1][0], outs[3][0], outs[2][0]
             best = re.search(r"best: sample (\d+)", outs[3][1])
-            for what, ok in (("sample 0 is the one-sample fold", same(one, sample(three, 0))),
+            for what, ok in (("sample 0 is the one-sample fold, to rounding", near(one, sample(three, 0))),
                              ("--out is the best sample", bool(best) and same(three, sample(three, int(best.group(1))))),
-                             ("sample 1 the same at N = 2 and 3", same(sample(two, 1), sample(three, 1))),
+                             ("sample 1 the same at N = 2 and 3, to rounding", near(sample(two, 1), sample(three, 1))),
                              ("the samples differ", not same(sample(three, 0), sample(three, 1)))):
                 if not ok: bad.append(what)
             cold3[name] = three
@@ -235,16 +286,31 @@ def samples_arm():
     return len(problems)
 
 
+def parse_only(argv, folds):
+    selection = [a for a in argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    if not selection:
+        return None
+    only = selection[0].split("=", 1)[1].split(",")
+    valid = {"folds", "oracles", "served", "batch", "samples"} | {c[0] for c in folds}
+    for name in only:
+        if name not in valid:
+            sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
+    return only
+
+
 def main():
     write = "--write" in sys.argv
-    only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
+    folds = fold_cases()
+    only = parse_only(sys.argv, folds)
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if METAL and os.path.exists(A100):
         a100 = json.load(open(A100))
         print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
     failed = 0
-    if not only or "folds" in only or any(c[0] in only for c in fold_cases()):
-        for case in fold_cases():
+    if not only or "folds" in only or any(c[0] in only for c in folds):
+        for case in folds:
             name, inputs, ref = case[:3]
             codes = case[3] if len(case) > 3 else None
             if only and "folds" not in only and name not in only:
@@ -254,11 +320,17 @@ def main():
             if "error" in got:
                 verdict, failed = "FAILED: " + got["error"], failed + 1
             elif want and not write:
-                ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT
+                # Round each difference to the precision printed by the fold or scorer.
+                ok = round(abs(got["plddt"] - want["plddt"]), 2) <= TOL_PLDDT
+                if want.get("ptm") is not None:
+                    ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
                 if want.get("rmsd") is not None:
-                    ok = ok and got["rmsd"] is not None and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, TOL_RMSD_REL * want["rmsd"])
+                    # Evaluate the percentage in decimal, without rounding its threshold to the printed grid.
+                    rmsd_tol = max(TOL_RMSD, float(Decimal(str(TOL_RMSD_REL)) * Decimal(str(want["rmsd"]))))
+                    ok = (ok and got["rmsd"] is not None and
+                          round(abs(got["rmsd"] - want["rmsd"]), 3) <= rmsd_tol)
                 for cls in ("ligand", "nucleic"):        # bond rms may move 0.01 A
-                    if cls in want: ok = ok and cls in got and abs(got[cls] - want[cls]) <= 0.01
+                    if cls in want: ok = ok and cls in got and round(abs(got[cls] - want[cls]), 3) <= 0.01
                 if "covalent" in want: ok = ok and got.get("covalent", 99) < 2.2     # bonded, not merely near
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
@@ -266,11 +338,16 @@ def main():
                 base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm", "ligand", "nucleic", "covalent") if k in got}
             extra = "".join(f"{k} {got[k]:.3f}  " for k in ("ligand", "nucleic", "covalent") if k in got)
             rmsd = f"RMSD {got['rmsd']:.3f} A  " if got.get("rmsd") is not None else "RMSD   -      "
+            ms = f"{got['ms']:7.1f} ms" if got.get("ms") is not None else "      - ms"
             body = "" if "error" in got else \
-                f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}{got['ms']:7.1f} ms  "
+                f"{rmsd}pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {extra}{ms}  "
             print(f"{name:24s} {body}{verdict}", flush=True)
     if not only or "oracles" in only:
-        for name, data in ([] if METAL else oracle_cases()):   # (the oracle arms are this card's)
+        cases = [] if METAL else oracle_cases()
+        if only and not cases:
+            print("No oracle comparisons ran for the requested --only selection.")
+            failed += 1
+        for name, data in cases:
             for arm, fast in (("f32", False), ("fast", True)):
                 got, error = run_oracle(data, fast)
                 if error:
@@ -285,8 +362,11 @@ def main():
         failed += batch_arm()
     if not only or "samples" in only:
         failed += samples_arm()
-    if write:
-        json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
+    if write and not failed:
+        tmp = BASELINE + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+        os.replace(tmp, BASELINE)
         print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")

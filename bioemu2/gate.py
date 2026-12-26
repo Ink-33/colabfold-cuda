@@ -30,6 +30,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from decimal import Decimal
+from statistics import median
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -58,6 +61,7 @@ VJP_BOUND = {"d/dx": 1e-3, "d/dsigma": 5e-3}
 # a fold's RMSD may move 0.15 A (a BioEmu2 sample is a sample: five of them at one seed span ~0.5 A), its mean 0.1,
 # a bond rms 0.01
 TOL_RMSD, TOL_MEAN, TOL_BOND = 0.15, 0.10, 0.01
+SAMPLES = 5
 
 
 def option(name, fallback):
@@ -137,11 +141,11 @@ def oracle_results(text, expected, fast):
     return got, None
 
 
-def run_oracle(name, job, dump, export, flags, weights, fast):
-    data, odir = os.path.join(TMP, "in-" + name), os.path.join(TMP, "oracle-" + name)
-    if not os.path.exists(os.path.join(odir, "model.idx")):
+def run_oracle(name, job, dump, export, flags, weights, fast, workdir=None):
+    data, odir = os.path.join(workdir or TMP, "in-" + name), os.path.join(workdir or TMP, "oracle-" + name)
+    if workdir is None or not os.path.exists(os.path.join(odir, "model.idx")):
         subprocess.run([sys.executable, os.path.join(HERE, "oracle_input.py"), dump, odir], check=True, capture_output=True)
-    if not os.path.exists(os.path.join(data, "model.idx")):
+    if workdir is None or not os.path.exists(os.path.join(data, "model.idx")):
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), data, "--job=" + job, *export], check=True,
                        capture_output=True)
     cmd = [os.path.join(REPO, "cf-bioemu2"), data, f"--weights={weights}", f"--oracle={odir}", "--samples=0",
@@ -157,50 +161,82 @@ def run_oracle(name, job, dump, export, flags, weights, fast):
     return got, error
 
 
+def oracle_pair(name, job, dump, export, flags, weights):
+    # Share exports across precisions only. A previous invocation can have a different job or dump.
+    os.makedirs(TMP, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=TMP) as workdir:
+        for arm, fast in (("f32", False), ("fast", True)):
+            yield arm, run_oracle(name, job, dump, export, flags, weights, fast, workdir)
+
+
 def ca(pdb, chain=None):
     out = []
-    for line in open(pdb):
-        if line.startswith(("ATOM", "HETATM")) and line[12:16] == " CA " and line[16] in " A" and (chain is None or line[21] == chain):
-            out.append([float(line[30:38]), float(line[38:46]), float(line[46:54])])
+    with open(pdb) as f:
+        for line in f:
+            if line.startswith(("ATOM", "HETATM")) and line[12:16] == " CA " and line[16] in " A" and (chain is None or line[21] == chain):
+                out.append([float(line[30:38]), float(line[38:46]), float(line[46:54])])
     return out
 
 
 def kabsch_rmsd(p, q):
     import numpy as np
     p, q = np.asarray(p, float), np.asarray(q, float)
+    if p.ndim != 2 or q.ndim != 2 or p.shape != q.shape or p.shape[0] == 0 or p.shape[1] != 3:
+        raise ValueError(f"CA coordinate shape mismatch: {p.shape} vs {q.shape}")
+    if not (np.isfinite(p).all() and np.isfinite(q).all()):
+        raise ValueError("non-finite CA coordinates")
     p, q = p - p.mean(0), q - q.mean(0)
     u, _, vt = np.linalg.svd(p.T @ q)
     d = np.sign(np.linalg.det(u @ vt))
+    if d == 0:
+        d = 1.0
     r = u @ np.diag([1, 1, d]) @ vt
     return float(np.sqrt(((p @ r - q) ** 2).sum(1).mean()))
 
 
 def chain_ok(pdb):
     """Every consecutive CA within 3.4-4.2 A, the chain check every port's gate makes (cis-prolines aside)."""
-    import numpy as np
-    x = np.asarray(ca(pdb))
-    d = np.linalg.norm(x[1:] - x[:-1], axis=1)
-    return float(np.median(d)), bool(np.median(d) > 3.6 and np.median(d) < 4.0)
+    return _chain_spacing(ca(pdb))
+
+
+def _chain_spacing(x):
+    if len(x) < 2 or not all(math.isfinite(v) for point in x for v in point):
+        return float("nan"), False
+    d = [math.dist(a, b) for a, b in zip(x, x[1:])]
+    med = median(d)
+    return med, bool(math.isfinite(med) and 3.6 < med < 4.0)
 
 
 def fold(name, inputs, flags=()):
     os.makedirs(TMP, exist_ok=True)
     pdb = os.path.join(TMP, name + ".pdb")
-    for f in glob.glob(os.path.join(TMP, name + "*.pdb")):
+    if os.path.exists(pdb):
+        os.remove(pdb)
+    for f in glob.glob(glob.escape(os.path.join(TMP, name)) + "_sample-*.pdb"):
         os.remove(f)
-    p = subprocess.run([os.path.join(REPO, "cf-bioemu2"), f"--out={pdb}", *inputs, "--samples=5", "--steps=200", "--seed=0", *flags],
+    p = subprocess.run([os.path.join(REPO, "cf-bioemu2"), f"--out={pdb}", *inputs, f"--samples={SAMPLES}", "--steps=200", "--seed=0", *flags],
                        capture_output=True, text=True)
     text = p.stdout + p.stderr
     if p.returncode or not os.path.exists(pdb):
         return None, text, None
-    samples = [pdb] + [os.path.join(TMP, f"{name}_sample-{k}.pdb") for k in range(1, 100)
-                       if os.path.exists(os.path.join(TMP, f"{name}_sample-{k}.pdb"))]
+    extra = [(k, os.path.join(TMP, f"{name}_sample-{k}.pdb")) for k in range(1, 100)]
+    extra = [(k, path) for k, path in extra if os.path.exists(path)]
+    if extra and extra[-1][0] - extra[0][0] + 1 != len(extra):
+        return None, f"{name}: gap in sample numbers", None
+    samples = [pdb] + [path for _, path in extra]
     return samples, text, re.search(r"sampler ([\d.]+) ms", text)
 
 
-def bonds(pdb, codes):
-    b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
-    return {cls: float(m.group(1)) for cls in ("ligand", "nucleic") for m in [re.search(cls + r" ([\d.]+)", b)] if m}
+def bonds(pdb, codes, required=None):
+    p = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes],
+                       capture_output=True, text=True)
+    if p.returncode:
+        text = (p.stdout + p.stderr).strip()
+        return {"error": "bonds: " + (text.splitlines()[-1] if text else f"exit {p.returncode}")}
+    got = {cls: float(value) for cls, value in re.findall(r"\b(ligand|nucleic) (\d+(?:\.\d+)?)(?=\s|$)", p.stdout)}
+    if required and required not in got:
+        return {"error": f"bonds: missing or invalid {required} RMS"}
+    return got
 
 
 def fold_cases(weights):
@@ -210,15 +246,34 @@ def fold_cases(weights):
 
     def score6mrr(samples):
         ref = ca(crystal)
-        r = [kabsch_rmsd(ca(s)[:len(ref)], ref) for s in samples]
+        r = []
+        for s in samples:
+            pts = ca(s)
+            if len(pts) != len(ref):
+                return {"error": f"{os.path.basename(s)}: {len(pts)} CA atoms, expected {len(ref)}"}
+            try:
+                r.append(kabsch_rmsd(pts, ref))
+            except ValueError as exc:
+                return {"error": f"{os.path.basename(s)}: {exc}"}
+        caca, ok = chain_ok(samples[0])
+        if not ok:
+            return {"error": f"{os.path.basename(samples[0])}: invalid CA-CA median {caca}"}
         return {"rmsd": round(r[0], 3), "mean": round(sum(r) / len(r), 3), "best": round(min(r), 3),
-                "caca": round(chain_ok(samples[0])[0], 3)}
+                "caca": round(caca, 3)}
+
+    def score6mrr_gol_sep(samples):
+        got = score6mrr(samples)
+        if "error" in got:
+            return got
+        b = bonds(samples[0], "GOL,SEP", "ligand")
+        if "error" in b:
+            return b
+        return {**got, **b}
 
     cases["6mrr"] = (["--job=" + os.path.join(JOBS, "6mrr.json")], w, score6mrr)
     cases["6mrr-equilibrium"] = (["--job=" + os.path.join(JOBS, "6mrr.json"), "--mode=equilibrium"], w, score6mrr)
-    cases["6mrr-gol-sep"] = (["--job=" + os.path.join(JOBS, "6mrr-gol-sep.json")], w,
-                             lambda s: {**score6mrr(s), **bonds(s[0], "GOL,SEP")})
-    cases["rna-dna"] = (["--job=" + os.path.join(JOBS, "rna-dna.json")], w, lambda s: bonds(s[0], "A,C,G,U,DA,DC,DG,DT"))
+    cases["6mrr-gol-sep"] = (["--job=" + os.path.join(JOBS, "6mrr-gol-sep.json")], w, score6mrr_gol_sep)
+    cases["rna-dna"] = (["--job=" + os.path.join(JOBS, "rna-dna.json")], w, lambda s: bonds(s[0], "A,C,G,U,DA,DC,DG,DT", "nucleic"))
     return cases
 
 
@@ -232,22 +287,55 @@ def propagation(weights):
                                                     "--lag-ns=1", "--propagation-steps=2"], w)
     if not samples:
         return {"error": text.strip().splitlines()[-1] if text.strip() else "failed"}
+    if len(samples) < 2 or len(samples) % 2:
+        return {"error": f"expected at least 2 propagation frames in pairs, got {len(samples)}"}
     ref = ca(start)
     # sample i * 2 + k is trajectory i, step k + 1
-    first = [kabsch_rmsd(ca(samples[i * 2]), ref) for i in range(len(samples) // 2)]
-    return {"frames": len(samples), "step1": round(sum(first) / len(first), 3), "caca": round(chain_ok(samples[-1])[0], 3),
+    first = []
+    for i, sample in enumerate(samples):
+        pts = ca(sample)
+        if len(pts) != len(ref):
+            return {"error": f"{os.path.basename(sample)}: {len(pts)} CA atoms, expected {len(ref)}"}
+        caca, ok = _chain_spacing(pts)
+        if not ok:
+            return {"error": f"{os.path.basename(sample)}: invalid CA-CA median {caca}"}
+        if i % 2:
+            continue
+        try:
+            first.append(kabsch_rmsd(pts, ref))
+        except ValueError as exc:
+            return {"error": f"{os.path.basename(sample)}: {exc}"}
+    return {"frames": len(samples), "step1": round(sum(first) / len(first), 3), "caca": round(caca, 3),
             "ms": float(timing.group(1)) if timing else None}
+
+
+def parse_only(argv):
+    selection = [a for a in argv[1:] if a == "--only" or a.startswith("--only=")]
+    if len(selection) > 1 or "--only" in selection:
+        sys.exit("use one --only=<name>[,<name>...]")
+    if not selection:
+        return None
+    only = selection[0].split("=", 1)[1].split(",")
+    valid = {"oracles", "folds", "served", "batch", "6mrr", "6mrr-equilibrium", "6mrr-gol-sep", "rna-dna",
+             "propagation", "6mrr-propagation"}
+    for name in only:
+        if name not in valid:
+            sys.exit(f"unknown --only selection {name!r}. Choose from {', '.join(sorted(valid))}")
+    return only
 
 
 def main():
     write = "--write" in sys.argv
-    only = option("only", None)
-    only = only.split(",") if only else None
+    only = parse_only(sys.argv)
     weights_f32 = option("weights-f32", "")      # BioEmu2's float32 export (the oracle arm's weights): --weights-f32=<dir>
     weights = option("weights", "")
-    base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
+    base = {}
+    if os.path.exists(BASELINE):
+        with open(BASELINE) as f:
+            base = json.load(f)
     failed = 0
     if not only or "oracles" in only:
+        oracles_ran = 0
         for name, job, dump, export, flags in oracle_cases():
             if not weights_f32 or not os.path.isdir(weights_f32):
                 print(f"{name:24s} skipped: no float32 export (--weights-f32=<dir>)")
@@ -260,8 +348,8 @@ def main():
             if any(e.startswith("--smiles-from=") for e in export):
                 print(f"{name:24s} skipped: --smiles-from is LocalFold's exporter's (tools/native-ref/bioemu2/export_input.mjs)")
                 continue
-            for arm, fast in (("f32", False), ("fast", True)):
-                got, error = run_oracle(name, job, dump, export, flags, weights_f32, fast)
+            oracles_ran += 1
+            for arm, (got, error) in oracle_pair(name, job, dump, export, flags, weights_f32):
                 if error:
                     print(f"{name + ' ' + arm:24s} FAILED: {error}"); failed += 1; continue
                 vjp = {k: v for k, v in got.items() if k.startswith("vjp")}
@@ -276,22 +364,33 @@ def main():
                     good = math.isfinite(v) and 0 <= v <= bound
                     failed += not good
                     print(f"{'':24s} {k}: {v:.2e} (bound {bound:.0e})  {'ok' if good else 'FAILED'}", flush=True)
-    if not only or "folds" in only or any(c in only for c in ("6mrr", "6mrr-equilibrium", "6mrr-gol-sep", "rna-dna", "propagation")):
+        if only and "oracles" in only and oracles_ran == 0:
+            print("No BioEmu2 oracle comparisons ran (check --weights-f32=<dir> and oracle-dumps/).")
+            failed += 1
+    if not only or "folds" in only or any(c in only for c in ("6mrr", "6mrr-equilibrium", "6mrr-gol-sep", "rna-dna", "propagation", "6mrr-propagation")):
         for name, (inputs, flags, score) in fold_cases(weights).items():
             if only and "folds" not in only and name not in only:
                 continue
             samples, text, timing = fold(name, inputs, flags)
-            got = {"error": text.strip().splitlines()[-1] if text.strip() else "failed"} if not samples else score(samples)
-            if samples and timing: got["ms"] = float(timing.group(1))
+            if not samples:
+                got = {"error": text.strip().splitlines()[-1] if text.strip() else "failed"}
+            elif len(samples) != SAMPLES:
+                got = {"error": f"expected {SAMPLES} samples, got {len(samples)}"}
+            else:
+                got = score(samples)
+            if samples and timing and "error" not in got: got["ms"] = float(timing.group(1))
             failed += report(name, got, base, write)
-        if not only or "folds" in only or "propagation" in only:
+        if not only or "folds" in only or "propagation" in only or "6mrr-propagation" in only:
             failed += report("6mrr-propagation", propagation(weights), base, write)
     if not only or "served" in only:
         failed += served_arm(weights)
     if not only or "batch" in only:
         failed += batch_arm(weights)
-    if write:
-        json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
+    if write and not failed:
+        tmp = BASELINE + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+        os.replace(tmp, BASELINE)
         print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")
@@ -336,11 +435,16 @@ def report(name, got, base, write):
     if want and not write:
         ok = True
         for k, v in want.items():
-            if k == "ms" or k not in got or got[k] is None:
+            if k == "ms":
+                continue
+            if k not in got or got[k] is None:
+                ok = False
                 continue
             tol = TOL_MEAN if k == "mean" else TOL_RMSD if k in ("rmsd", "best", "step1") else TOL_BOND if k in ("ligand", "nucleic") \
                 else 0.05 if k == "caca" else 0
-            ok = ok and abs(got[k] - v) <= tol
+            # The recorded metrics are decimal values. Binary subtraction can put an exact tie over the bound.
+            ok = (ok and math.isfinite(got[k]) and math.isfinite(v)
+                  and abs(Decimal(str(got[k])) - Decimal(str(v))) <= Decimal(str(tol)))
         verdict, bad = ("ok" if ok else "MOVED") + f" (baseline {json.dumps({k: v for k, v in want.items() if k != 'ms'})})", int(not ok)
     if write:
         base[name] = got

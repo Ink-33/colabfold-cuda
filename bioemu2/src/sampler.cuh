@@ -525,7 +525,6 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
       for (int a = 0; a < N * 3; ++a) np[a] = (float)(eps * Nd(rng[p]));
       if (preComp) {
         augment(companions[p], mask, nextR[p].data(), nextSh[p].data());
-        if (batch >= n) std::copy(companions[p].begin(), companions[p].end(), hc + per * p);
       }
     }
     compReady = preComp;
@@ -553,7 +552,7 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
       const int b = std::min(batch, n - p0);
       for (int k = 0; k < b; ++k) {
         std::copy(x[p0 + k].begin(), x[p0 + k].end(), hx + per * k);
-        if (comp && !(compReady && batch >= n))
+        if (comp)
           std::copy(companions[p0 + k].begin(), companions[p0 + k].end(), hc + per * k);
       }
       CK(cudaMemcpyAsync(dx, hx, per * b * 4, cudaMemcpyHostToDevice, STREAM));
@@ -607,21 +606,24 @@ inline std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d,
 // the records of pdb.template (export_input.mjs) with these coordinates
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
   std::ifstream in(templatePath);
-  if (!in) { fprintf(stderr, "no %s (cpp/featurise/bioemu2-featurise writes it)\n", templatePath.c_str()); lfExit(1); }
+  if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/bioemu2-featurise writes it)");
   FILE* f = openOut(out, "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); lfExit(1); }
   fprintf(f, "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head - the B-factor column is zero, not a pLDDT\n");
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
+      if (atom < 0 || (size_t)atom * 3 + 2 >= x.size()) {
+        fclose(f);
+        lfFailJob("pdb.template atom index " + std::to_string(atom) + " out of range (" + std::to_string(x.size() / 3) + ")");
+      }
       char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2]);
+      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1], x[(size_t)atom * 3 + 2]);
       line = line.substr(0, 30) + coords + line.substr(54);
     }
     fprintf(f, "%s\n", line.c_str());
   }
-  fclose(f);
+  closeOut(f, out);
 }
 
 }  // namespace be2

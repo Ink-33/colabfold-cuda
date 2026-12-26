@@ -23,7 +23,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -41,10 +43,16 @@ struct Token { int asym, res, mol; bool resolved; std::vector<std::array<float, 
 // (-1 none) and its existing slots, the truth [n*dense*3] and its resolved mask by slot
 inline std::vector<Token> tokens(int n, int dense, const int* asym, const int* res, const int* mol, const std::vector<int>& center,
                                  const std::vector<char>& exists, const std::vector<double>& xt, const std::vector<double>& gm) {
+  if (n < 0 || dense < 0) throw std::invalid_argument("b2contact::tokens: negative n or dense");
+  const size_t total = (size_t)n * (size_t)dense;
+  if (n > 0 && (!asym || !res || !mol)) throw std::invalid_argument("b2contact::tokens: null token metadata");
+  if (center.size() < (size_t)n || exists.size() < total || gm.size() < total || xt.size() < total * 3)
+    throw std::invalid_argument("b2contact::tokens: truncated input buffers");
   std::vector<Token> T(n);
   for (int t = 0; t < n; ++t) {
     Token& k = T[t];
     k.asym = asym[t]; k.res = res[t]; k.mol = mol[t];
+    if (center[t] >= (int)gm.size()) throw std::out_of_range("b2contact::tokens: center index out of range");
     k.resolved = center[t] >= 0 && gm[center[t]] > 0;
     for (int s = 0; s < dense; ++s) {
       const size_t i = (size_t)t * dense + s;
@@ -70,9 +78,19 @@ struct Rng {
 inline Rng engineRng(std::mt19937_64& g) {
   Rng r;
   r.random = [&g] { return std::uniform_real_distribution<double>(0, 1)(g); };
-  r.pick = [&g](int n) { return std::uniform_int_distribution<int>(0, n - 1)(g); };
-  r.geometric = [&g](double p) { return (long)std::geometric_distribution<long>(p)(g) + 1; };
+  r.pick = [&g](int n) {
+    if (n <= 0) throw std::invalid_argument("b2contact::engineRng: pick requires n > 0");
+    return std::uniform_int_distribution<int>(0, n - 1)(g);
+  };
+  r.geometric = [&g](double p) -> long {
+    if (!std::isfinite(p) || p <= 0.0 || p > 1.0)
+      throw std::invalid_argument("b2contact::engineRng: geometric p must be in (0, 1]");
+    if (p == 1.0) return 1L;  // numpy.random.geometric(1.0) == 1; std::geometric_distribution requires p < 1
+    const long draws = std::geometric_distribution<long>(p)(g);
+    return draws >= std::numeric_limits<long>::max() ? std::numeric_limits<long>::max() : draws + 1;
+  };
   r.sample = [&g](int n, int k) {
+    if (n < 0 || k < 0 || k > n) throw std::invalid_argument("b2contact::engineRng: invalid sample(n, k)");
     std::vector<int> a(n); for (int i = 0; i < n; ++i) a[i] = i;
     for (int i = 0; i < k; ++i) std::swap(a[i], a[std::uniform_int_distribution<int>(i, n - 1)(g)]);
     a.resize(k); return a;
@@ -103,7 +121,11 @@ inline double dist64(const std::array<float, 3>& p, const std::array<float, 3>& 
 inline bool within64(const std::vector<std::array<float, 3>>& A, const std::vector<std::array<float, 3>>& B, double cutoff) {
   if (A.empty() || B.empty()) throw std::runtime_error("zero-size array to reduction operation minimum which has no identity");
   double m = INFINITY;
-  for (const auto& a : A) for (const auto& b : B) m = std::min(m, dist64(a, b));
+  for (const auto& a : A) for (const auto& b : B) {
+    const double d = dist64(a, b);
+    if (std::isnan(d)) return false;  // match numpy np.min NaN propagation (NaN < cutoff is false)
+    if (d < m) m = d;
+  }
   return m < cutoff;
 }
 
@@ -119,6 +141,14 @@ inline std::vector<std::array<float, 3>> chainAtoms(const std::vector<Token>& T,
 
 // The conditioning for one (cropped) example. Throws where Boltz raises.
 inline Conditioning sample(const std::vector<Token>& T, const Options& o, const Rng& r) {
+  if (!std::isfinite(o.pocketProp) || o.pocketProp < 0.0 || o.pocketProp > 1.0)
+    throw std::invalid_argument("b2contact::sample: pocketProp must be in [0, 1]");
+  if (!std::isfinite(o.contactProp) || o.contactProp < 0.0 || o.contactProp >= 1.0)
+    throw std::invalid_argument("b2contact::sample: contactProp must be in [0, 1)");
+  if (!std::isfinite(o.cutoffMin) || !std::isfinite(o.cutoffMax) || o.cutoffMin <= 0.0 || o.cutoffMax < o.cutoffMin)
+    throw std::invalid_argument("b2contact::sample: invalid cutoff range");
+  if (!std::isfinite(o.geometricP) || o.geometricP < 0.0 || o.geometricP > 1.0)
+    throw std::invalid_argument("b2contact::sample: geometricP must be in [0, 1]");
   const int n = (int)T.size();
   Conditioning C; C.n = n;
   C.cls.assign((size_t)n * n, UNSELECTED);
@@ -140,13 +170,22 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
         if (t.mol == NONPOLYMER || t.asym == pocketAsym || !t.resolved) continue;
         if (t.atoms.empty() || bx.empty()) throw std::runtime_error("zero-size array to reduction operation minimum which has no identity");
         float m = INFINITY;
-        for (const auto& a : t.atoms) for (const auto& b : bx) m = std::min(m, dist32(a, b));
-        if ((double)m < cutoff) { pocket[i] = 1; ++count; }
+        bool hasNan = false;
+        for (const auto& a : t.atoms) {
+          for (const auto& b : bx) {
+            const float d = dist32(a, b);
+            if (std::isnan(d)) { hasNan = true; break; }
+            if (d < m) m = d;
+          }
+          if (hasNan) break;
+        }
+        if (!hasNan && (double)m < cutoff) { pocket[i] = 1; ++count; }
       }
       if (!count) continue;
       if (o.geometricP > 0) {    // select_subset_from_mask
-        const long v = r.geometric(o.geometricP) + 1;
-        const int k = (int)std::min<long>(v, count);
+        const long g = r.geometric(o.geometricP);
+        if (g < 1) throw std::invalid_argument("b2contact::sample: geometric draw must be >= 1");
+        const int k = (g >= (long)count - 1) ? count : (int)(g + 1);
         std::vector<int> trueIdx; for (int i = 0; i < n; ++i) if (pocket[i]) trueIdx.push_back(i);
         const std::vector<int> pickd = r.sample(count, k);
         std::fill(pocket.begin(), pocket.end(), 0);
@@ -190,7 +229,7 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
         for (int a = 0; a < n; ++a) {
           if (T[a].atoms.empty()) continue;
           for (int b = 0; b < n; ++b) {
-            if (std::abs(T[a].res - T[b].res) <= 8 || T[b].atoms.empty()) continue;
+            if (std::llabs((long long)T[a].res - (long long)T[b].res) <= 8 || T[b].atoms.empty()) continue;
             if (within64(T[a].atoms, T[b].atoms, cutoff)) pairs.push_back({a, b});
           }
         }

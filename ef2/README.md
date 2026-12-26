@@ -106,7 +106,8 @@ never fetched from the network behind it. Folds are the same either way.
 | flag | default | |
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
-| `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (one GPU, without frames, server or oracle) |
+| `--save-embeddings`, `--embeddings-only` | | save the [embeddings](#output) with the fold or stop after the trunk (one GPU, without frames or oracle; a served job may carry them) |
+| `--load-pair-embedding=<npy>` | | fold from a given pair embedding, as `--save-embeddings` writes it (float32, tokens x tokens x pair width), without the language model or the trunk. One GPU, not with `--embeddings-only`; a served job may carry it |
 | `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise |
 | `--samples=N` | 1 | diffusion samples from one trunk (1 to 64). Each is written as `<out>_sample<k>` with its JSONs; `--out` is the best by pTM (0.8 ipTM + 0.2 pTM for a complex). The ranking is this port's: biohub's `fold()` returns the samples in order and picks none. Sample 0 is the one-sample fold. Not with `--frames` or `--embeddings-only` |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |

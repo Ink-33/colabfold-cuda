@@ -22,8 +22,9 @@ using F8 = __nv_fp8_e4m3;
 // 0.04-0.2 typical and 6.7 at most with 1% of it under 0.003, so x16; the transition's ReLU'd intermediate reaches 22, so x8.
 // Each is undone by the next GEMM's alpha (an f16 or bf16 output) or carried by the bias (an e4m3 one)
 constexpr float XN_SCALE = 16.f, MID_SCALE = 8.f;
+inline bool hasFp8() { return fp8Tensor() || fp8TriHopper(); }     // (a Hopper card's under --fp8: the GEMMs below, not the FP8 kernels)
 inline bool on() {
-  static const bool v = (fp8Tensor() || LF_FP8_EMULATE) && !proc().noFp8 && !proc().f32;     // (--no-fp8 and --f32: the emulated forms too)
+  static const bool v = (hasFp8() || LF_FP8_EMULATE) && !proc().noFp8 && !proc().f32;     // (--no-fp8 and --f32: the emulated forms too)
   return v;
 }
 __global__ void absMaxHalfK(const half* __restrict__ w, size_t n, unsigned* __restrict__ out) {
@@ -92,7 +93,7 @@ inline const W& weight(const std::string& key, const half* w, int in, int out) {
   dim3 g((out + 31) / 32, (in + 31) / 32), b(32, 8);
   toF8TK<<<g, b, 0, STREAM>>>(w, wt, in, out, ldexpf(1.f, k));
   r.wt = wt;
-  if (LF_FP8_EMULATE || !fp8Tensor()) {
+  if (LF_FP8_EMULATE || !hasFp8()) {
     half* wh = wpool<half>((size_t)in * out); __nv_bfloat16* wb = wpool<__nv_bfloat16>((size_t)in * out);
     f8TBackK<half><<<blocks((size_t)in * out), 256, 0, STREAM>>>(wt, wh, in, out, r.inv);
     f8TBackK<__nv_bfloat16><<<blocks((size_t)in * out), 256, 0, STREAM>>>(wt, wb, in, out, r.inv);
@@ -113,7 +114,7 @@ inline const float* scaledBias(const float* b, int n, float s) {
 // (the weight's is undone here)
 inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows, int in, int out, const float* biasF,
                  bool relu, float beta, float alpha = 1.f) {
-  if (LF_FP8_EMULATE || !fp8Tensor()) {     // (the 16-bit GEMM on the e4m3-rounded operands, X's scale undone as it widens;
+  if (LF_FP8_EMULATE || !hasFp8()) {     // (the 16-bit GEMM on the e4m3-rounded operands, X's scale undone as it widens;
                                            // the widened weight already carries its own scale undone)
     if (yt == CUDA_R_16BF) {
       __nv_bfloat16* xb = scratch<__nv_bfloat16>("f8.emx", rows * in);
@@ -196,7 +197,9 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
   const Plan& pl = it->second;
   if (bias) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
   void* ws = pl.ws ? scratch<unsigned char>("f8.ws", pl.ws) : nullptr;
-  if (cublasStatus_t st = cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, Y, pl.lc, Y, pl.ld, &pl.algo, ws, pl.ws, STREAM);
+  // (C is not read at beta 0, and with an e4m3 output its layout (bf16) is not D's: CUDA 13.4's cuBLASLt refuses C = Y there
+  // - CUBLAS_STATUS_INVALID_VALUE, every call then on the bf16 route below - where a null C is accepted by every version)
+  if (cublasStatus_t st = cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, beta == 0.f ? nullptr : Y, pl.lc, Y, pl.ld, &pl.algo, ws, pl.ws, STREAM);
       st != CUBLAS_STATUS_SUCCESS) {
     if (yt == CUDA_R_8F_E4M3) {      // (offered by the heuristic and refused by the matmul - an RTX PRO 6000, status 7: the bf16 route)
       static LF_TLS bool said = false;

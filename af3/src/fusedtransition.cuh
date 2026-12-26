@@ -95,6 +95,239 @@ inline const half* ftWeightsM8(const half* W, int ld, int K, int NC, int cols, i
   return tiles[key] = out;
 }
 
+#ifndef LF_FTRANS16H_SM12
+#define LF_FTRANS16H_SM12 1
+#endif
+#if LF_FTRANS16H_SM12
+// GeForce Blackwell (sm_120 RTX 5090 / sm_121 GB10): 2x-rate HMMA.16816.F16 SwiGLU pair transition (--approx only).
+// 8 warps/blk x 2 blk/SM = 16 warps/SM (48 KB dynamic SMEM overlapping LN Xs with 2x24 KB NC=32 weight stages),
+// double-buffered ldsm4t pipelines, 5-op tanh.approx.f16x2 0.125*silu(a)*b pre-scale + 8x epilogue rescale with
+// non-finite check wired to fl90::pvOvfDev(). --define=LF_FTRANS16H_SM12=0 restores base bit-exact.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+__device__ __forceinline__ void fth12Cp16(uint32_t dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void fth12Ldsm4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
+}
+__device__ __forceinline__ void fth12Ldsm4t(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr) : "memory");
+}
+__device__ __forceinline__ void fth12MmaH(uint32_t& d0, uint32_t& d1, const uint32_t* a,
+                                          uint32_t b0, uint32_t b1, uint32_t c0, uint32_t c1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};"
+               : "=r"(d0), "=r"(d1)
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+}
+// 0.125 * silu(a) * b in f16x2 (0x3800 = 0.5h, 0x3000 = 0.125h -> 8x FP16 headroom on both pa and W2 acc).
+__device__ __forceinline__ uint32_t fth12Swiglu8(uint32_t a, uint32_t b) {
+  uint32_t r;
+  asm("{\n\t.reg .b32 h, th, s, bs;\n\t"
+      "mul.f16x2 h, %1, %3;\n\t"
+      "tanh.approx.f16x2 th, h;\n\t"
+      "fma.rn.f16x2 s, h, th, h;\n\t"
+      "mul.f16x2 bs, %2, %4;\n\t"
+      "mul.f16x2 %0, s, bs;\n\t}"
+      : "=r"(r) : "r"(a), "r"(b), "r"(0x38003800u), "r"(0x30003000u));
+  return r;
+}
+__device__ __forceinline__ float fth12WarpSum(float v) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+__device__ __forceinline__ void fth12Issue(uint32_t st, const half* __restrict__ W1t, const half* __restrict__ W2,
+                                           int I, int j, int tid) {
+  constexpr int NC = 32, W1B = 128 * NC * 2;
+  const size_t src0 = (size_t)j * 128 * NC;
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+    const int idx = tid + q * 256;
+    const size_t so = src0 + (size_t)idx * 8;
+    const int k1 = idx >> 2, c1 = (idx & 3) * 8;
+    const uint32_t d1 = st + 2u * (uint32_t)stageSw<NC>(k1, c1);
+    fth12Cp16(d1, W1t + so);
+    fth12Cp16(d1 + W1B, W1t + (size_t)128 * I + so);
+    const int k2 = idx >> 4, c2 = (idx & 15) * 8;
+    fth12Cp16(st + 2 * W1B + 2u * (uint32_t)w2Sw<128>(k2, c2), W2 + so);
+  }
+  cpCommit();
+}
+#endif
+
+template <class PT>
+__global__ void __launch_bounds__(256, 2)
+fusedTransitionH16Sm12K(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+                        const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
+                        unsigned* __restrict__ pvOvf) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+  constexpr int C = 128, NC = 32, W1B = C * NC * 2, STAGE = 3 * W1B;
+  static_assert(2 * STAGE == 49152 && (size_t)8 * 16 * C * 2 <= 2 * STAGE, "48 KB dynamic smem for 2 blk/SM");
+  extern __shared__ __align__(16) unsigned char ft16hSm[];
+  const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5, l15 = lane & 15;
+  const uint32_t sb = (uint32_t)__cvta_generic_to_shared(ft16hSm);
+  const size_t row0 = (size_t)blockIdx.x * 128 + (size_t)warp * 16;
+  const bool warpLive = row0 < rows;
+
+  if (warpLive) {
+    const float s0 = lnScale[lane * 4 + 0], s1 = lnScale[lane * 4 + 1];
+    const float s2 = lnScale[lane * 4 + 2], s3 = lnScale[lane * 4 + 3];
+    const float o0 = lnOffset[lane * 4 + 0], o1 = lnOffset[lane * 4 + 1];
+    const float o2 = lnOffset[lane * 4 + 2], o3 = lnOffset[lane * 4 + 3];
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+      const size_t r = row0 + i;
+      uint32_t p0 = 0u, p1 = 0u;
+      if (r < rows) {
+        const float4 v = pairLd4<PT>(x, r * C + lane * 4);
+        const float mean = fth12WarpSum((v.x + v.y) + (v.z + v.w)) * (1.f / 128.f);
+        const float d0 = v.x - mean, d1 = v.y - mean, d2 = v.z - mean, d3 = v.w - mean;
+        const float var = fth12WarpSum((d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3)) * (1.f / 128.f);
+        const float rstd = rsqrtf(var + 1e-5f);
+        p0 = pack2(d0 * rstd * s0 + o0, d1 * rstd * s1 + o1);
+        p1 = pack2(d2 * rstd * s2 + o2, d3 * rstd * s3 + o3);
+      }
+      *reinterpret_cast<uint2*>(ft16hSm + 2 * w2Sw<128>(warp * 16 + i, lane * 4)) = make_uint2(p0, p1);
+    }
+    __syncwarp();
+  }
+
+  const uint32_t w2Lane = (uint32_t)l15 * 256u + ((uint32_t)((lane >> 4) ^ (lane & 7)) << 4);
+  const uint32_t w1Lane = 2u * (uint32_t)stageSw<NC>(l15, (lane >> 4) * 8);
+  uint32_t xa[8][4];
+  if (warpLive) {
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+      fth12Ldsm4(xa[s][0], xa[s][1], xa[s][2], xa[s][3], sb + (uint32_t)warp * 4096u + (w2Lane ^ ((uint32_t)s << 5)));
+  }
+  __syncthreads();
+
+  const int nJ = I / NC;
+  fth12Issue(sb, W1t, W2, I, 0, tid);
+  uint32_t acch[16][2];
+#pragma unroll
+  for (int n = 0; n < 16; ++n) acch[n][0] = acch[n][1] = 0u;
+
+  for (int j = 0; j < nJ; ++j) {
+    cpWait<0>();
+    __syncthreads();
+    if (j + 1 < nJ) fth12Issue(sb + (uint32_t)((j + 1) & 1) * STAGE, W1t, W2, I, j + 1, tid);
+    if (!warpLive) continue;
+    const uint32_t st = sb + (uint32_t)(j & 1) * STAGE;
+
+#pragma unroll 1
+    for (int t = 0; t < 2; ++t) {
+      uint32_t ha[2][2] = {{0u, 0u}, {0u, 0u}}, hb[2][2] = {{0u, 0u}, {0u, 0u}};
+      const uint32_t a1 = st + (w1Lane ^ ((uint32_t)t << 5));
+      uint32_t ba[2][4], bb[2][4];
+      fth12Ldsm4t(ba[0][0], ba[0][1], ba[0][2], ba[0][3], a1);
+      fth12Ldsm4t(bb[0][0], bb[0][1], bb[0][2], bb[0][3], a1 + W1B);
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const int cur = s & 1;
+        if (s + 1 < 8) {
+          fth12Ldsm4t(ba[cur ^ 1][0], ba[cur ^ 1][1], ba[cur ^ 1][2], ba[cur ^ 1][3], a1 + (uint32_t)(s + 1) * (16 * NC * 2));
+          fth12Ldsm4t(bb[cur ^ 1][0], bb[cur ^ 1][1], bb[cur ^ 1][2], bb[cur ^ 1][3], a1 + W1B + (uint32_t)(s + 1) * (16 * NC * 2));
+        }
+        fth12MmaH(ha[0][0], ha[0][1], xa[s], ba[cur][0], ba[cur][1], ha[0][0], ha[0][1]);
+        fth12MmaH(ha[1][0], ha[1][1], xa[s], ba[cur][2], ba[cur][3], ha[1][0], ha[1][1]);
+        fth12MmaH(hb[0][0], hb[0][1], xa[s], bb[cur][0], bb[cur][1], hb[0][0], hb[0][1]);
+        fth12MmaH(hb[1][0], hb[1][1], xa[s], bb[cur][2], bb[cur][3], hb[1][0], hb[1][1]);
+      }
+      uint32_t pa[4];
+      pa[0] = fth12Swiglu8(ha[0][0], hb[0][0]);
+      pa[1] = fth12Swiglu8(ha[0][1], hb[0][1]);
+      pa[2] = fth12Swiglu8(ha[1][0], hb[1][0]);
+      pa[3] = fth12Swiglu8(ha[1][1], hb[1][1]);
+
+      const uint32_t a2 = st + 2 * W1B + (uint32_t)t * 4096u;
+      uint32_t vb[2][4];
+      fth12Ldsm4t(vb[0][0], vb[0][1], vb[0][2], vb[0][3], a2 + w2Lane);
+#pragma unroll
+      for (int q = 0; q < 8; ++q) {
+        const int cur = q & 1;
+        if (q + 1 < 8)
+          fth12Ldsm4t(vb[cur ^ 1][0], vb[cur ^ 1][1], vb[cur ^ 1][2], vb[cur ^ 1][3], a2 + (w2Lane ^ ((uint32_t)(q + 1) << 5)));
+        fth12MmaH(acch[2 * q][0], acch[2 * q][1], pa, vb[cur][0], vb[cur][1], acch[2 * q][0], acch[2 * q][1]);
+        fth12MmaH(acch[2 * q + 1][0], acch[2 * q + 1][1], pa, vb[cur][2], vb[cur][3], acch[2 * q + 1][0], acch[2 * q + 1][1]);
+      }
+    }
+  }
+  __syncthreads();
+  if (!warpLive) return;
+
+  unsigned char* const ws = ft16hSm + warp * 4096;
+  const int g = lane >> 2, tq = lane & 3;
+#pragma unroll
+  for (int n = 0; n < 16; ++n) {
+    const int off = ((n ^ g) << 4) + tq * 4;
+    *reinterpret_cast<uint32_t*>(ws + g * 256 + off) = acch[n][0];
+    *reinterpret_cast<uint32_t*>(ws + (g + 8) * 256 + off) = acch[n][1];
+  }
+  __syncwarp();
+  bool ovf = false;
+#pragma unroll 4
+  for (int i = 0; i < 16; ++i) {
+    const size_t r = row0 + i;
+    if (r >= rows) break;
+    const uint2 hv = *reinterpret_cast<const uint2*>(ws + i * 256 + (((lane >> 1) ^ (i & 7)) << 4) + (lane & 1) * 8);
+    if (((hv.x & 0x7C00u) == 0x7C00u) || ((hv.x & 0x7C000000u) == 0x7C000000u) ||
+        ((hv.y & 0x7C00u) == 0x7C00u) || ((hv.y & 0x7C000000u) == 0x7C000000u)) {
+      ovf = true;
+      continue;
+    }
+    const float2 h0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+    const float2 h1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+    float4 v = pairLd4<PT>(x, r * C + lane * 4);
+    v.x = fmaf(h0.x, 8.f, v.x); v.y = fmaf(h0.y, 8.f, v.y);
+    v.z = fmaf(h1.x, 8.f, v.z); v.w = fmaf(h1.y, 8.f, v.w);
+    pairSt4<PT>(x, r * C + lane * 4, v);
+  }
+  if (__any_sync(0xffffffffu, ovf) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+#endif
+}
+
+inline bool fusedTransitionH16Sm12(float* x, size_t rows, int C, int I, const float* lnScale, const float* lnOffset,
+                                   const half* W1, const half* W2) {
+  constexpr size_t SMEM = 49152;
+  if (C != 128 || I <= 0 || (I % 32) != 0 || rows == 0 || !x || !lnScale || !lnOffset || !W1 || !W2 ||
+      !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
+      (!(LF_HACC_SM89 && ccOf() == 89) && ccOf() != 120 && ccOf() != 121) || !fitsSmem(SMEM) ||
+      (((uintptr_t)W1 | (uintptr_t)W2) & 15) || (((uintptr_t)x) & (PAIR16 ? 7 : 15)))
+    return false;
+  static LF_TLS int ready = -1;
+  static LF_TLS unsigned* ovf12 = nullptr;
+  static LF_TLS bool attrBf = false, attrF = false;
+  if (ready < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a{}, b{};
+    ready = (cudaFuncGetAttributes(&a, fusedTransitionH16Sm12K<P16>) == cudaSuccess && (a.ptxVersion == 89 || a.ptxVersion >= 120) &&
+             cudaFuncGetAttributes(&b, fusedTransitionH16Sm12K<float>) == cudaSuccess && (b.ptxVersion == 89 || b.ptxVersion >= 120)) ? 1 : 0;
+  }
+  if (!ready) return false;
+  if (!ovf12) {
+    if (capturingNow()) return false;
+    ovf12 = fl90::pvOvfDev();
+    if (!ovf12) return false;
+  }
+  bool& attr = PAIR16 ? attrBf : attrF;
+  if (!attr) {
+    if (capturingNow()) return false;
+    if (PAIR16) smemAttr((fusedTransitionH16Sm12K<P16>), (int)SMEM);
+    else smemAttr((fusedTransitionH16Sm12K<float>), (int)SMEM);
+    attr = true;
+  }
+  const half* w1t = transitionW1Tiles<false>(W1, 128, I, 32);
+  fl90::PV_HACC_USED = true;
+  WITH_PAIR_T(
+    fusedTransitionH16Sm12K<PT><<<(unsigned)((rows + 127) / 128), 256, SMEM, STREAM>>>(
+      x, lnScale, lnOffset, w1t, W2, rows, I, ovf12));
+  return true;
+}
+#endif
+
 // RELU: AlphaFold 2's transition - x += ReLU(LN(x) W1 + b1) W2 + b2, W1 [C][I] (one half, not SwiGLU's two);
 // without it the kernel is AF3's. MT: 16-row tiles a warp - at 2 every weight fragment read from shared
 // memory feeds two MMAs instead of one (the kernel is bound by those reads at MT 1); NC: intermediate
@@ -773,7 +1006,7 @@ inline bool fusedTransitionSplit256(float* x, size_t rows, int I, const float* l
   constexpr int C = 256, WM = 4, R = 16 * WM;
   constexpr size_t smem = ftSplitSmem<C, WM>();
   if (I % FTS_NC || !fitsSmem(smem)) return false;
-  using PT = __nv_bfloat16;
+  using PT = P16;
   const half* w1t = transitionW1Tiles<true>(W1, C, I, FTS_NC);
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((fusedTransitionSplitK<C, WM, PT>), (int)smem); attr = true; }
@@ -831,6 +1064,9 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
     fusedTransitionK<C, WARPS, RELU, MT, NC, PT, NST><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       x, lnScale, lnOffset, w1t, W2, rows, I, b1, b2));
 }
+#ifndef LF_TRANS16_SM12
+#define LF_TRANS16_SM12 1
+#endif
 #ifndef FT_ONE_STAGE
 #define FT_ONE_STAGE 1
 #endif
@@ -871,9 +1107,18 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   // tokens (--bench-trans), bit-identical; where it does not fit (a T4) or the input is small, the one-tile forms
   // AF2's (ReLU) on sm_12x: one tile a warp on SIXTEEN warps, 256 rows a block (94 KB), each weight stage spread over
   // twice the rows - an RTX PRO 6000's 1,000-residue pair transition 1.20 -> 0.94 ms a call (--bench-pair: two tiles
-  // on 4 warps 1.19, one tile on 8 1.03), bit-identical. AF3's SwiGLU form there is unmeasured and keeps the rule below
+  // on 4 warps 1.19, one tile on 8 1.03), bit-identical
   if constexpr (RELU) {
     if (ccMajor() == 12 && (rows + 255) / 256 >= MIN_BLOCKS && fitsSmem((size_t)256 * (128 + 8) * 2 + 2 * ftStage<128, 16, RELU>())) {
+      fusedTransitionAt<16, RELU, 1, 16>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
+      return true;
+    }
+  } else if (LF_TRANS16_SM12 && ccOf() == 120) {
+    // AF3's (SwiGLU) on sm_120: the same form, 7.6-9.4% less than one tile on 4 warps at 292, 324, 372, 400, 1,000 and 1,400
+    // tokens on an RTX PRO 4000. Its blocks are four times fewer, so a part-filled last wave costs more: from four blocks an
+    // SM, where the worst length measured is level (268 tokens, +0.8%). Not sm_121: a GB10 is slower with it (below)
+    static const size_t sms = [] { int dev, v; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev)); return (size_t)v; }();
+    if ((rows + 255) / 256 >= 4 * sms && fitsSmem((size_t)256 * (128 + 8) * 2 + 2 * ftStage<128, 16, RELU>())) {
       fusedTransitionAt<16, RELU, 1, 16>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
       return true;
     }
@@ -912,17 +1157,165 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   return true;
 }
 inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
-  // (64 channels - the MSA's and the templates' transition: the one-tile form, on every card with cp.async)
-  if (C == 64 && !PAIR16 && ccMajor() >= 8)
+  // (64 channels - the MSA's transition: a Hopper card's resident-weight wgmma kernel, trans90.cuh; else the one-tile form)
+  if (C == 64 && !PAIR16 && ccMajor() >= 8) {
+    if (tr90::run64(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                    Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
     return fusedTransitionRaw<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                                      Wh(pre + ".transition1"), Wh(pre + ".transition2"));
+  }
   if (C != 128 || I % FT_NC) return false;
   // a B200: the AF3 form on tcgen05 (pair_tc5.cuh)
   if (ptc::transTcRun(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                       Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
+  // a Hopper card: the AF3 form on wgmma and TMA (trans90.cuh)
+  if (tr90::run(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
   // (a small pair: four warp sets - transitionSets)
   if (transitionSets<false>(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"), nullptr, nullptr)) return true;
+#if LF_FTRANS16H_SM12
+  if (fusedTransitionH16Sm12(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
+                             Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;
+#endif
   return fusedTransitionRaw(x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                             Wh(pre + ".transition1"), Wh(pre + ".transition2"));
+}
+
+// The atom block's feed-forward GEMMs in one kernel (the H100 agent's atomFfn90K idea, on mma.sync; af3's fusedTransitionK
+// without its ends): out = SwiGLU(xm W1) W2, f16 in and out, the 2 x hidden intermediate in registers 32 columns at a time
+// and never in memory. 64 atoms a block on 4 warps; the weights stream through four stages (W1 as transitionW1Tiles lays
+// it), three chunks in flight. rmsModulateK before it and the gated add after stay kernels of their own: with them inside
+// (a warp walking its 16 rows) the block's serial loads made it 35 us a call against 13 - measured, 5CAJ's sampler
+// 204 -> 217 ms.
+// (four stages of 32 columns: 115.7 KB a block, which an A100's SM holds; a card that allows less - an RTX PRO 6000, an
+// L4, an A10 - keeps the three GEMMs, as does a T4, which has no cp.async. Two stages of 16 columns, 42 KB, fit every
+// card and gave the win back on an A100: 5CAJ's sampler 201.7 -> 203.9 ms. The RTX PRO 6000 agent found the missing check.)
+// UP: boltz2's up-gate - W1 is [a | b | u] and the gate swish(a) b u; its stage holds a third tile, so three stages
+// (the same 115.7 KB)
+constexpr int AFFN_NC = 32;
+template <bool UP> constexpr int AFFN_NST = UP ? 3 : 4;
+template <bool UP> constexpr int AFFN_BYTES = 64 * (128 + 8) * 2 + AFFN_NST<UP> * (int)(ftStage<128, AFFN_NC, false>() + (UP ? 128 * AFFN_NC * 2 : 0));
+template <bool UP = false>
+__global__ void __launch_bounds__(128, 1)
+atomFfnK(const half* __restrict__ xm, const half* __restrict__ W1t, const half* __restrict__ W2, half* __restrict__ out, int rows, int I) {
+  constexpr int C = 128, WARPS = 4, NC = AFFN_NC, FT_ROWS = 64, NTH = 128, LDX = C + 8, KS = C / 16, NT = C / 8, NST = AFFN_NST<UP>;
+  constexpr size_t STAGE = ftStage<C, NC, false>() + (UP ? (size_t)C * NC * 2 : 0);
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* Xs = (half*)smem;
+  unsigned char* stages = smem + (size_t)FT_ROWS * LDX * 2;
+  auto W1a = [&](int s) { return (half*)(stages + s * STAGE); };
+  auto W1b = [&](int s) { return W1a(s) + C * NC; };
+  auto W1u = [&](int s) { return W1b(s) + C * NC; };
+  auto W2s = [&](int s) { return W1b(s) + (UP ? 2 : 1) * C * NC; };
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int row0 = blockIdx.x * FT_ROWS, chunks = I / NC;
+  constexpr int IT1 = (C * (NC / 8) + NTH - 1) / NTH, IT2 = (NC * (C / 8) + NTH - 1) / NTH;
+  static_assert((C * (NC / 8)) % NTH == 0 && (NC * (C / 8)) % NTH == 0, "whole pieces a thread");
+  const int k0_1 = (int)threadIdx.x / (NC / 8), c0_1 = ((int)threadIdx.x % (NC / 8)) * 8, sw1 = stageSw<NC>(k0_1, c0_1);
+  const int k0_2 = (int)threadIdx.x / (C / 8), c0_2 = ((int)threadIdx.x % (C / 8)) * 8, sw2 = w2Sw<C>(k0_2, c0_2);
+  auto issue = [&](int j, int st) {
+    half *a = W1a(st) + sw1, *b = W1b(st) + sw1, *u = W1u(st) + sw1, *w2 = W2s(st) + sw2;
+    const half* src1 = W1t + ((size_t)j * C + k0_1) * NC + c0_1;
+    const half* src2 = W2 + (size_t)(j * NC + k0_2) * C + c0_2;
+#pragma unroll
+    for (int it = 0; it < IT1; ++it) {
+      const int off = it * (NTH / (NC / 8)) * NC;
+      cpAsync16(a + off, src1 + off, true); cpAsync16(b + off, src1 + off + (size_t)C * I, true);
+      if constexpr (UP) cpAsync16(u + off, src1 + off + (size_t)2 * C * I, true);
+    }
+#pragma unroll
+    for (int it = 0; it < IT2; ++it) { const int off = it * (NTH / (C / 8)) * C; cpAsync16(w2 + off, src2 + off, true); }
+    cpCommit();
+  };
+#pragma unroll
+  for (int j = 0; j < NST - 1; ++j) { if (j < chunks) issue(j, j); else cpCommit(); }
+  // the rows (rmsModulateK's f16 output) by cp.async, a group of their own: 64 x 16 pieces of 16 bytes, 8 a thread
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int piece = it * NTH + (int)threadIdx.x, r = piece >> 4, c = (piece & 15) * 8, row = row0 + r;
+    cpAsync16(Xs + r * LDX + c, xm + (size_t)(row < rows ? row : 0) * C + c, row < rows);
+  }
+  cpCommit();
+  cpWait<0>();
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+  float acc[NT][4] = {};
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl8 = (lane >> 4) * 8;
+  for (int j = 0; j < chunks; ++j) {
+    const int st = j % NST;
+    // chunk j has landed (NST - 2 later groups may be in flight); past the barrier no warp reads chunk j - 1's stage
+    cpWait<NST - 2>();
+    __syncthreads();
+    if (j + NST - 1 < chunks) issue(j + NST - 1, (j + NST - 1) % NST); else cpCommit();
+    const half *a = W1a(st), *b = W1b(st), *u = W1u(st), *w2 = W2s(st);
+    float ha[NC / 8][4] = {}, hb[NC / 8][4] = {}, hu[UP ? NC / 8 : 1][4] = {};
+    constexpr int N2 = NC / 16, STEPS1 = KS * N2;
+    uint32_t fa[2][4], fb[2][4], fu[2][4];
+    ldsm4t(fa[0], a + stageSw<NC>(kl, cl8)); ldsm4t(fb[0], b + stageSw<NC>(kl, cl8));
+    if constexpr (UP) ldsm4t(fu[0], u + stageSw<NC>(kl, cl8));
+#pragma unroll
+    for (int s1 = 0; s1 < STEPS1; ++s1) {
+      const int cur = s1 & 1, ks = s1 / N2, n2 = s1 % N2;
+      if (s1 + 1 < STEPS1) {
+        const int nks = (s1 + 1) / N2, nn2 = (s1 + 1) % N2;
+        ldsm4t(fa[cur ^ 1], a + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8)); ldsm4t(fb[cur ^ 1], b + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8));
+        if constexpr (UP) ldsm4t(fu[cur ^ 1], u + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl8));
+      }
+      mma16816(ha[2 * n2], xa[ks], fa[cur][0], fa[cur][1]); mma16816(ha[2 * n2 + 1], xa[ks], fa[cur][2], fa[cur][3]);
+      mma16816(hb[2 * n2], xa[ks], fb[cur][0], fb[cur][1]); mma16816(hb[2 * n2 + 1], xa[ks], fb[cur][2], fb[cur][3]);
+      if constexpr (UP) { mma16816(hu[2 * n2], xa[ks], fu[cur][0], fu[cur][1]); mma16816(hu[2 * n2 + 1], xa[ks], fu[cur][2], fu[cur][3]); }
+    }
+    auto gate = [&](int nt, int e) { const float v = ha[nt][e], w = v * sigmH(v) * hb[nt][e]; if constexpr (UP) return w * hu[nt][e]; else return w; };
+#pragma unroll
+    for (int t = 0; t < NC / 16; ++t) {
+      uint32_t pa[4] = {pack2(gate(2 * t, 0), gate(2 * t, 1)), pack2(gate(2 * t, 2), gate(2 * t, 3)),
+                        pack2(gate(2 * t + 1, 0), gate(2 * t + 1, 1)), pack2(gate(2 * t + 1, 2), gate(2 * t + 1, 3))};
+      uint32_t vb[2][4];
+      ldsm4t(vb[0], w2 + w2Sw<C>(t * 16 + kl, cl8));
+#pragma unroll
+      for (int et = 0; et < NT; et += 2) {
+        const int cur = (et >> 1) & 1;
+        if (et + 2 < NT) ldsm4t(vb[cur ^ 1], w2 + w2Sw<C>(t * 16 + kl, (et + 2) * 8 + cl8));
+        mma16816(acc[et], pa, vb[cur][0], vb[cur][1]); mma16816(acc[et + 1], pa, vb[cur][2], vb[cur][3]);
+      }
+    }
+  }
+  // the end, through the warp's own rows of Xs (fusedTransitionK's): 64 f32 columns at a time, a float4 a lane
+  constexpr int RW = 16, LDY = C / 2 + 4, LPR = 2;
+  float* Ys = reinterpret_cast<float*>(Xs + warp * RW * LDX);
+  const int rl0 = lane / (C / 8), cl = (lane % (C / 8)) * 4;
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int c = hh * (C / 2) + cl;
+#pragma unroll
+    for (int e8 = 0; e8 < NT / 2; ++e8) {
+      const int et = hh * (NT / 2) + e8, c8 = e8 * 8 + tig * 2;
+      *reinterpret_cast<float2*>(Ys + g * LDY + c8) = make_float2(acc[et][0], acc[et][1]);
+      *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c8) = make_float2(acc[et][2], acc[et][3]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < RW / LPR; ++i) {
+      const int row = row0 + warp * RW + rl0 + i * LPR;
+      if (row >= rows) continue;
+      const float4 a4 = *reinterpret_cast<const float4*>(Ys + (rl0 + i * LPR) * LDY + cl);
+      const __half2 h0 = __floats2half2_rn(a4.x, a4.y), h1 = __floats2half2_rn(a4.z, a4.w);
+      *reinterpret_cast<uint2*>(out + (size_t)row * C + c) = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+    }
+    if (hh == 0) __syncwarp();
+  }
+}
+// [a | b | u] W1 (boltz2's up-gated transition) as atomFfnK<true> streams it: three runs of NC-column tiles; kept a weight
+inline const half* upW1Tiles(const half* W1, int C, int I, int NC) {
+  static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& kv : tiles) CK(cudaFreeAsync(kv.second, STREAM)); tiles.clear(); }); hooked = true; }
+  auto it = tiles.find({W1, NC});
+  if (it != tiles.end()) return it->second;
+  half* out = poolAllocT<half>((size_t)3 * C * I);
+  for (int h = 0; h < 3; ++h) tileColumns(W1, C, 3 * I, h * I, I, NC, out + (size_t)h * C * I);
+  return tiles[{W1, NC}] = out;
 }

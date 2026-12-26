@@ -581,6 +581,60 @@ launched; the arm was removed in 4224eb4):
 
 (Found on branch argon-ptx, Round 5 Module 6, and ported.)
 
+### The MSA transition in one Hopper kernel (msatr90.cuh, 2026-12-24)
+
+On an H100 the MSA16 stack's transition (256 -> 1,024 -> 256, ReLU, both biases) was still two cuBLASLt GEMMs over row
+chunks of ~65k rows, the widened rows (with the bias column) written and read back: 1.41 ms a call at a 1,000-residue
+multimer's 508,000 rows, ~400 TFLOP/s, 7.7% of the fold (profile of `faster` 2b5462c4,
+Modal H100 SXM 80 GB). `msatr90::msaTrans90K` does the whole transition from the LayerNorm the column attention's output
+kernel already emitted (bf16), in persistent CTAs of three warpgroups: a producer issuing TMA (the 128-row xn tile, then
+W1's and W2's 64-wide hidden slices through a 4-slot ring) and two consumers of 64 rows. A slice's up-projection is a
+256-deep m64n64k16 bf16 chain from shared memory; its bias and ReLU are applied in the registers that are the down
+projection's f16 A fragments (m64n256k16, accumulated over the 16 slices in registers); the epilogue adds b2 and the bf16
+residual and rounds once, through a staging buffer of its own so the next tile's xn lands under it. 168 registers, no
+spills, 210 KB of shared memory. The form is ESMFold2's transIn90K and AF3's trans90 ReLU mode; prior art for this
+transition fused is fable-52-opt-a100's 78cc0ca4 (A100, int8).
+
+The hidden rows are rounded to f16 where the GEMM path rounded them to bf16. Against the exact transition (f64, the
+hidden rows unrounded) on random AF2-scaled data the kernel is closer than the path it replaces: max 0.031 / RMS 0.0051
+against 0.034 / 0.0052, and 0.0082 / 0.0012 against 0.013 / 0.0017 with no residual (dev/probes/msatr90_test.cu, every
+row of 128, 300 and 513 rows, 2,256 of 17,101 and 65,024; compute-sanitizer memcheck, racecheck and synccheck clean).
+
+H100, on against off (`--define=LF_AF2_MSATR90=0`), off-on-on-off, GPU kernel time:
+
+| fold | off | on | |
+|---|---|---|---|
+| multimer v3, 200 res, 508 + 2,048 rows, 21 passes | 1,842 ms | 1,787 ms | -3.0% |
+| multimer, 600 res | 7,938 | 7,776 | -2.0% |
+| multimer, 1,000 res | 18,548 | 18,296 | -1.4% |
+| monomer --defaults, 261 res + alignment | 536 | 518 | -3.5% |
+| monomer --defaults, 1,000 res + alignment | 3,922 | 3,866 | -1.4% |
+
+The transition itself: 1,404 -> 1,068 ms at 1,000 residues (1.31x; 0.130 ms a 65,024-row chunk alone, 525 TFLOP/s).
+Accuracy, four `--seed`s each, CA RMSD to the `--f32` fold of the same seed (off -> on): 5CAJ + alignment --defaults
+0.016 -> 0.014 A (off's seed-to-seed spread 0.06-0.16 A), pLDDT within 0.01; 1BRS multimer with its template
+0.014 -> 0.013 A (spread 0.02-0.04); 1BRS multimer alone (undetermined, pLDDT ~39) 7.1 -> 5.3 A inside a 10-16 A spread.
+af2/gate.py: this H100's baseline recorded from the off build, the on build held to it - folds, served, batch and multi
+all ok. Not taken here: `--fp8` (the e4m3 transition8 path runs first) and a single sequence's rows (smallmsa.cuh).
+The derived weights (W1 K-major in bf16, W2 K-major) are made in warmStackWeights with the others and never forgotten,
+as af2's are; the kernel keeps no state between calls.
+
+### A monomer's template pair stack, once a fold (2026-12-24)
+
+The monomer's template pair stack (two blocks a template, 64 channels) reads the templates' features, the pair mask and
+the weights, never the pair, so every pass made the same representations. Pass 0 keeps them and later passes run only
+the attention against their own pair. They are kept in `tmplheld.*`, which is in no shared family: the f32
+representations with several templates (L^2 * 64 * 4 bytes each), the f16 values alone with one. `held` is set from the
+pass number and the buffer is given back at the fold's end (the warm-up fold's too), so nothing crosses a fold: kept by
+name like other scratch, a server held it through every later fold, 1 GB after one of 1,000 residues and four templates. The multimer's stack reads the query pair, `--use-dropout` draws new masks each
+pass and a card short of memory gives the buffers back, so those three run every pass as before.
+`--define=LF_AF2_TMPL_ONCE=0` turns it off.
+
+Every output byte for byte the parent's. Warm folds of four passes on an A100, no alignment: 261 residues 294.5 -> 290.5 ms
+with one template and 318.3 -> 300.1 with four, 1,000 residues 4764 -> 4668 and 5212 -> 4824. With an alignment the
+Evoformer's MSA stack dominates and the gain is 0.3-3.5%. The gate's monomer template cases fold with `--recycles=0`, so
+they never reach the reuse.
+
 ### What hand-written PTX taught (branch argon-ptx, 2026-10-25/26)
 
 Four rounds on branch argon-ptx rewrote the fold's kernels in inline PTX, tuned on an A10. On this A100 they bought 0-4%

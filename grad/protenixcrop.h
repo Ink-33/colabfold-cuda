@@ -60,22 +60,35 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
                  const std::vector<double>& weights = {0.2, 0.4, 0.4}) {
   const int n = (int)tok.size();
   static const char* names[3] = {"ContiguousCropping", "SpatialCropping", "SpatialInterfaceCropping"};
-  Crop out; const int method = D.choice(weights); out.method = names[method];
+  Crop out; const int method = D.choice(weights);
+  if (method < 0 || method >= 3) throw std::runtime_error("Invalid crop method index");
+  out.method = names[method];
   // atom_sums: each token's reference space's atom count
   std::map<int, int> uidAtoms; for (const auto& t : tok) uidAtoms[t.uid] += t.atoms;
   if (method == 0) {
-    std::vector<int> chains; for (const auto& t : tok) chains.push_back(t.chain);
+    if (tok.empty()) throw std::runtime_error("No tokens to crop");
+    std::vector<int> chains;
+    for (const auto& t : tok) {
+      if (t.chain < 0) throw std::runtime_error("Negative chain index");
+      chains.push_back(t.chain);
+    }
     std::vector<int> uniq(chains); std::sort(uniq.begin(), uniq.end()); uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-    std::vector<int> len(uniq.back() + 1, 0); for (int c : chains) ++len[c];      // (torch.bincount)
+    std::map<int, int> len; for (int c : chains) ++len[c];      // (torch.bincount)
     std::vector<int> offset; for (int c : uniq) offset.push_back((int)(std::find(chains.begin(), chains.end(), c) - chains.begin()));
     // identify_mol_type: each reference space's first and last token; a metal: its space one token, its chain one
     // token, one atom
     std::map<int, std::pair<int, int>> span; std::map<int, int> count;
-    for (int t = 0; t < n; ++t) { auto it = span.find(tok[t].uid); if (it == span.end()) span[tok[t].uid] = {t, t}; else it->second.second = t; ++count[tok[t].uid]; }
+    for (int t = 0; t < n; ++t) if (tok[t].uid >= 0) {
+      auto it = span.find(tok[t].uid); if (it == span.end()) span[tok[t].uid] = {t, t}; else it->second.second = t; ++count[tok[t].uid];
+    }
     std::vector<int> first(n), last(n); std::vector<char> metal(n, 0);
     for (int t = 0; t < n; ++t) {
-      first[t] = span[tok[t].uid].first; last[t] = span[tok[t].uid].second;
-      if (count[tok[t].uid] == 1 && len[tok[t].chain] == 1) metal[t] = uidAtoms[tok[t].uid] == 1;
+      if (tok[t].uid >= 0) {
+        first[t] = span[tok[t].uid].first; last[t] = span[tok[t].uid].second;
+        if (count[tok[t].uid] == 1 && len[tok[t].chain] == 1) metal[t] = uidAtoms[tok[t].uid] == 1;
+      } else {
+        first[t] = t; last[t] = t;
+      }
     }
     auto qualify = [&](int size, int minSize, int added) { return size >= minSize && size + added <= cropSize; };
     // _determine_start_end_point: a run's ends off the middle of a reference space (drop_last on)
@@ -124,7 +137,14 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
   }
   // spatial: the reference chains' tokens, their centre distances to every token (scipy's cdist in double, then a
   // float32 tensor)
-  std::vector<int> ref; for (int t = 0; t < n; ++t) if (std::count(refChains.begin(), refChains.end(), tok[t].chain)) ref.push_back(t);
+  std::vector<int> ref;
+  for (int t = 0; t < n; ++t) {
+    // Every resolved centre can enter the distance sort. NaN keys break its strict weak ordering.
+    if (tok[t].resolved) {
+      for (float x : tok[t].c) if (!std::isfinite(x)) throw std::runtime_error("Non-finite resolved crop centre");
+    }
+    if (std::count(refChains.begin(), refChains.end(), tok[t].chain)) ref.push_back(t);
+  }
   auto distance = [&](int a, int b) {
     double v = 0; for (int k = 0; k < 3; ++k) { const double e = (double)tok[a].c[k] - (double)tok[b].c[k]; v += e * e; }
     return (float)std::sqrt(v);
@@ -153,8 +173,8 @@ inline Crop crop(const std::vector<Token>& tok, int cropSize, const std::vector<
   std::sort(keep.begin(), keep.end());
   // drop_uncompleted_mol: a reference space the crop cuts, dropped whole
   std::vector<char> in(n, 0); for (int t : keep) in[t] = 1;
-  std::set<int> outside; for (int t = 0; t < n; ++t) if (!in[t]) outside.insert(tok[t].uid);
-  std::vector<int> kept; for (int t : keep) if (!outside.count(tok[t].uid)) kept.push_back(t);
+  std::set<int> outside; for (int t = 0; t < n; ++t) if (!in[t] && tok[t].uid >= 0) outside.insert(tok[t].uid);
+  std::vector<int> kept; for (int t : keep) if (tok[t].uid < 0 || !outside.count(tok[t].uid)) kept.push_back(t);
   out.keep = kept; return out;
 }
 

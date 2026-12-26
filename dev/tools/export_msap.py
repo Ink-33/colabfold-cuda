@@ -39,21 +39,21 @@ opts = dict(x[2:].split("=", 1) for x in sys.argv[1:] if x.startswith("--") and 
 out_dir = args[0] if args else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "weights")
 src = os.path.expanduser(opts.get("weights", "~/.cache/localfold/msap-checkpoint"))
 FILES = ("model_cuex.bin", "contact.bin", "confind_contact.bin")
-def find(n):
-    hits = glob.glob(f"{src}/*/snapshots/*/{n}") or glob.glob(f"{src}/{n}")
-    return hits[0] if hits else None
-if not all(find(n) for n in FILES):
+# Resolve the checkpoint as a unit. Partial snapshots can contain different revisions of the three files.
+snapshots = sorted(glob.glob(os.path.join(glob.escape(src), "*", "snapshots", "*")))
+checkpoint = next((d for d in [src, *snapshots] if all(os.path.isfile(os.path.join(d, n)) for n in FILES)), None)
+if checkpoint is None:
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
-        sys.exit(f"Error: no MSA Pairformer checkpoint under {src}, and huggingface_hub is not installed to fetch it "
+        sys.exit(f"Error: no complete MSA Pairformer checkpoint under {src}, and huggingface_hub is not installed to fetch it "
                  "(pip install huggingface_hub)")
     print(f"downloading yakiyama/MSA-Pairformer into {src}")
-    snapshot_download("yakiyama/MSA-Pairformer", cache_dir=src, allow_patterns=list(FILES))
+    checkpoint = snapshot_download("yakiyama/MSA-Pairformer", cache_dir=src, allow_patterns=list(FILES))
 sd = {}
 for n in FILES:
-    hit = find(n)
-    if not hit: sys.exit(f"Error: no {n} under {src}")
+    hit = os.path.join(checkpoint, n)
+    if not os.path.isfile(hit): sys.exit(f"Error: no {n} under {checkpoint}")
     sd.update(torch.load(hit, map_location="cpu", weights_only=True))
 used = set()
 def t(name):

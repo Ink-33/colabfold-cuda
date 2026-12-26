@@ -30,7 +30,7 @@ TOL_RMS, TOL_MAX = 0.05, 0.5
 # the flags only a featuriser reads (cpp/featurise/standalone.h, inputFlags; and standalone.cpp's BIOEMU2_INPUT)
 INPUT_FLAGS = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template", "template-search-chains",
                "kinds", "ligands", "smiles", "modify", "max-msa", "max-extra", "msa-mask", "template-pad",
-               "no-span-chains", "ccd", "mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"}
+               "no-span-chains", "ccd", "mode", "contacts", "propagate-from", "lag-ns", "propagation-steps", "cyclic-chains"}
 # the dictionary the standalone hands its featuriser when it is on disk (standalone.cpp ccdFlag: fetch.h's
 # ccdPath(home()), $HOME/.cache/localfold/ccd/components.cif). It was this checkout's ccd/, which nothing writes, so the
 # served arm's featuriser read the RCSB's components one by one where the cold fold read the whole dictionary - two
@@ -74,6 +74,8 @@ def compare(cold, warm):
     if len(a) != len(b) or any(x[0] != y[0] for x, y in zip(a, b)):
         return f"{len(b)} atoms where the cold fold has {len(a)} (or in another order)"
     d = [math.dist(x[1:], y[1:]) for x, y in zip(a, b)]
+    if any(not math.isfinite(v) for v in d):
+        return "non-finite coordinates"
     return math.sqrt(sum(v * v for v in d) / len(d)), max(d)
 
 
@@ -151,7 +153,14 @@ def check_outputs(port, flags, cold, out):
     return detail, problems
 
 
-def served(port, server, cases, tmp):
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def served(port, server, cases, tmp, startup_timeout=300):
+    if not cases:
+        return [f"{port}: no cases to run"]
     problems = []
     root = os.path.join(tmp, f"served-{port}")
     shutil.rmtree(root, ignore_errors=True)
@@ -168,49 +177,59 @@ def served(port, server, cases, tmp):
             problems.append(f"{name}: featurising failed: {(p.stdout + p.stderr).strip()[-300:]}")
     if problems:
         return problems
-    log = open(os.path.join(root, "server.log"), "w")
-    proc = subprocess.Popen([*server, f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
-    try:
-        while "serving" not in open(log.name).read():
-            if proc.poll() is not None:
-                return [f"the {port} server exited: {open(log.name).read()[-400:]}"]
-            time.sleep(0.05)
-        order = list(cases) + [cases[0]]                  # ...and the first again, after everything else
-        for k, (name, featurise, fold, cold) in enumerate(order):
-            out = os.path.join(root, f"{name}-{k}.pdb")
-            job = os.path.join(jobs, f"{k:03d}")
-            with open(job + ".tmp", "w") as f:
-                f.write("\n".join([os.path.join(root, name), f"--out={out}", *fold]) + "\n")
-            os.rename(job + ".tmp", job + ".job")
-            while not os.path.exists(job + ".done"):
+    log_path = os.path.join(root, "server.log")
+    with open(log_path, "w") as log:
+        proc = subprocess.Popen([*server, f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + startup_timeout
+            while "serving" not in _read_text(log_path):
                 if proc.poll() is not None:
-                    said = open(job + ".log").read().strip() if os.path.exists(job + ".log") else ""
-                    print(f"  served #{k + 1:<2d} {name:24s} the server died", flush=True)
-                    return problems + [f"{name} (served #{k + 1}, after {', '.join(c[0] for c in order[:k]) or 'nothing'}):"
-                                       f" the {port} server died: {(said or open(log.name).read())[-400:]}"]
-                time.sleep(0.01)
-            code = int(open(job + ".done").read())
-            said = open(job + ".log").read() if os.path.exists(job + ".log") else ""
-            if code or not os.path.exists(out):
-                problems.append(f"{name} (served #{k + 1}): exit {code}: {said.strip()[-300:]}")
-                print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
-                continue
-            detail, errors = check_outputs(port, [*server[1:], *featurise, *fold], cold, out)
-            print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: "
-                  + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
-            if errors:
-                after = ", ".join(c[0] for c in order[:k]) or "nothing"
-                problems.extend(f"{name} (served #{k + 1}, after {after}): {e}" for e in errors)
-    finally:
-        if proc.poll() is None:
-            with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
-                f.write("quit\n")
-            os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
-            try:
-                proc.wait(60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        log.close()
+                    return [f"the {port} server exited: {_read_text(log_path)[-400:]}"]
+                if time.monotonic() >= deadline:
+                    return [f"the {port} server did not start within {startup_timeout}s: {_read_text(log_path)[-400:]}"]
+                time.sleep(0.05)
+            order = list(cases) + [cases[0]]                  # ...and the first again, after everything else
+            for k, (name, featurise, fold, cold) in enumerate(order):
+                out = os.path.join(root, f"{name}-{k}.pdb")
+                job = os.path.join(jobs, f"{k:03d}")
+                with open(job + ".tmp", "w") as f:
+                    f.write("\n".join([os.path.join(root, name), f"--out={out}", *fold]) + "\n")
+                os.rename(job + ".tmp", job + ".job")
+                while not os.path.exists(job + ".done"):
+                    if proc.poll() is not None:
+                        said = _read_text(job + ".log").strip() if os.path.exists(job + ".log") else ""
+                        print(f"  served #{k + 1:<2d} {name:24s} the server died", flush=True)
+                        return problems + [f"{name} (served #{k + 1}, after {', '.join(c[0] for c in order[:k]) or 'nothing'}):"
+                                           f" the {port} server died: {(said or _read_text(log_path))[-400:]}"]
+                    time.sleep(0.01)
+                raw_code = _read_text(job + ".done")
+                try:
+                    code = int(raw_code)
+                except ValueError:
+                    problems.append(f"{name} (served #{k + 1}): invalid exit status {raw_code!r}")
+                    print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
+                    continue
+                said = _read_text(job + ".log") if os.path.exists(job + ".log") else ""
+                if code or not os.path.exists(out):
+                    problems.append(f"{name} (served #{k + 1}): exit {code}: {said.strip()[-300:]}")
+                    print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
+                    continue
+                detail, errors = check_outputs(port, [*server[1:], *featurise, *fold], cold, out)
+                print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: "
+                      + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
+                if errors:
+                    after = ", ".join(c[0] for c in order[:k]) or "nothing"
+                    problems.extend(f"{name} (served #{k + 1}, after {after}): {e}" for e in errors)
+        finally:
+            if proc.poll() is None:
+                with open(os.path.join(jobs, "~quit.tmp"), "w") as f:
+                    f.write("quit\n")
+                os.rename(os.path.join(jobs, "~quit.tmp"), os.path.join(jobs, "~quit.job"))
+                try:
+                    proc.wait(60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
     return problems
 
 
@@ -221,6 +240,8 @@ def batched(port, command, cases, tmp):
     folding and the batch exiting 1.
       command  the standalone and the flags every line shares ([.../cf-af3, --model=boltz2, ...])
       cases    [(name, the line's flags (its input's and its own settings), the cold fold's PDB)]"""
+    if not cases:
+        return [f"{port}: no cases to run"]
     root = os.path.join(tmp, f"batch-{port}-{len(cases)}-{cases[0][0]}")
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root)
@@ -258,6 +279,10 @@ def batched(port, command, cases, tmp):
 def batch_arm(port, cases, tmp, shared=()):
     """A gate's `batch` arm: its fold cases [(name, flags, cold PDB)] as one --batch a model (--model is the command's),
     each held to its cold fold (batched above). Prints and returns the number of problems."""
+    if not cases:
+        print(f"{'batch':24s} FAILED: {port}: no cases to run", flush=True)
+        print(f"{'batch':24s} 1 problem(s)", flush=True)
+        return 1
     by_model = {}
     for name, flags, cold in cases:
         model = next((f for f in flags if f.startswith("--model=")), None)

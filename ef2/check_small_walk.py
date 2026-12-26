@@ -32,25 +32,42 @@ for model in ("esmfold2_lm600m", "esmfold2_lm300m"):
         targets.add(name)
         if kind == "b":
             src, first, n = t[2], int(t[3]), int(t[4])
-            assert src in source and 0 <= first < first + n <= math.prod(source[src]), line
+            if src not in source or not 0 <= first < first + n <= math.prod(source[src]):
+                raise AssertionError(line)
         elif kind == "p":
-            n, op, rank = int(t[2]), t[3], int(t[4]); assert op in ("v", "x", "i", "o"), line
+            n, op, rank = int(t[2]), t[3], int(t[4])
+            if op not in ("v", "x", "i", "o") or not 1 <= rank <= 6:
+                raise AssertionError(line)
             dims = list(map(int, t[5:5 + rank])); pos = 5 + rank
+            if len(dims) != rank or any(d <= 0 for d in dims):
+                raise AssertionError(line)
             dst = int(t[pos]); strides = list(map(int, t[pos + 1:pos + 1 + rank])); pos += rank + 1
             def bounds(start, stride):
+                # zip would silently drop the axes missing from a truncated view.
+                if len(stride) != rank:
+                    raise AssertionError(line)
                 offsets = [(d - 1) * s for d, s in zip(dims, stride)]
                 return start + sum(min(x, 0) for x in offsets), start + sum(max(x, 0) for x in offsets)
-            low, high = bounds(dst, strides); assert 0 <= low <= high < n, line
+            low, high = bounds(dst, strides)
+            if not 0 <= low <= high < n:
+                raise AssertionError(line)
             for _ in range(0 if op == "o" else 2 if op == "x" else 1):
                 src, off = t[pos], int(t[pos + 1]); strides = list(map(int, t[pos + 2:pos + 2 + rank])); pos += rank + 2
                 low, high = bounds(off, strides)
-                assert src in source and 0 <= low <= high < math.prod(source[src]), line
-        else:
-            assert kind in ("z", "c"), line
-    assert not any(n.startswith(("f/coda/", "f/lmEncoder/", "f/confidence/paeNorm/")) for n in targets)
-    assert "f/recycle/decay" not in targets and "f/readout" not in targets
-    assert metadata["meta/msaFeatures"] == 0 and metadata["meta/samplerSteps"] == 15
-    assert metadata["meta/lmDropout"] == 0, f"expected meta/lmDropout == 0 for {model}, got {metadata.get('meta/lmDropout')}"
-    assert metadata["f/confidence/distanceEmbedding#0"] == 128
+                if src not in source or not 0 <= low <= high < math.prod(source[src]):
+                    raise AssertionError(line)
+        elif kind not in ("z", "c"):
+            raise AssertionError(line)
+    if not targets:
+        raise AssertionError(f"{model}: no tensor instructions")
+    for name in targets:
+        if (name.startswith(("f/coda/", "f/lmEncoder/", "f/confidence/paeNorm/"))
+                or name in ("f/recycle/decay", "f/readout")):
+            raise AssertionError(f"{model}: unexpected tensor {name}")
+    expected = {"meta/msaFeatures": 0, "meta/samplerSteps": 15, "meta/lmDropout": 0,
+                "f/confidence/distanceEmbedding#0": 128}
+    for key, value in expected.items():
+        if metadata.get(key) != value:
+            raise AssertionError(f"expected {key} == {value} for {model}, got {metadata.get(key)}")
     reports.append(dict(model=model, tensors=len(targets), walk_lines=len(lines), all_source_and_view_bounds_valid=True))
 print(json.dumps(reports, indent=2))

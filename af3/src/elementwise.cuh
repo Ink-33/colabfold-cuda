@@ -519,8 +519,9 @@ __global__ void opmPermuteHK(const half* __restrict__ Pm, half* __restrict__ X, 
 // pair[i][j] += (bias + x) / (1e-3 + norm[i][j])   (AF3: the bias inside the scale)
 template <class PT = float>
 // xs: x's scale back up (AF2's standard form contracts its rows scaled down by a power of two, to fit float16)
+// keep: optional f32 addend v written beside the add (trunk.cuh opm0: block 0's update re-added on later recycle passes)
 __global__ void opmAddK(float* pair, const float* x, const float* bias, const float* norm, size_t i0,
-                        int Bi, int n, int C, bool biasAfterNorm, float xs = 1.f, float normVal = 0.f) {
+                        int Bi, int n, int C, bool biasAfterNorm, float xs = 1.f, float normVal = 0.f, float* keep = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), total4 = (size_t)Bi * n * c4;
@@ -543,6 +544,7 @@ __global__ void opmAddK(float* pair, const float* x, const float* bias, const fl
       float d = 1e-3f + nv;
       v = make_float4((b4.x + xs * x4.x) / d, (b4.y + xs * x4.y) / d, (b4.z + xs * x4.z) / d, (b4.w + xs * x4.w) / d);
     }
+    if (keep) *reinterpret_cast<float4*>(keep + at) = v;
     if constexpr (std::is_same_v<PT, float>) {
       float4 p4 = *reinterpret_cast<const float4*>(pair + at);
       *reinterpret_cast<float4*>(pair + at) = make_float4(p4.x + v.x, p4.y + v.y, p4.z + v.z, p4.w + v.w);

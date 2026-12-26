@@ -14,7 +14,9 @@ from esp import ESP
 ONE_4PI_EPS0 = 138.93545764438198   # kJ mol^-1 nm e^-2, OpenMM's
 
 def load(path):
-    b = open(path, 'rb').read(); o = 0
+    with open(path, 'rb') as f:
+        b = f.read()
+    o = 0
     magic, N, E = struct.unpack_from('<3i', b, o); o += 12
     assert magic == 0x4f4d4d31
     box0, box1, box2, rc, tol = struct.unpack_from('<5d', b, o); o += 40
@@ -32,10 +34,22 @@ def lj(r, sig, eps):
     sr6 = (sig/r)**6
     return 4*eps*(sr6*sr6 - sr6), 24*eps*(2*sr6*sr6 - sr6)/r   # energy, -dE/dr
 
+def _cubic_box(d):
+    box = np.asarray(d['box'], float)
+    if box.shape != (3,) or not np.all(np.isfinite(box)) or np.any(box <= 0):
+        raise ValueError(f'invalid box dimensions: {box}')
+    if not np.allclose(box, box[0], rtol=1e-12, atol=1e-12):
+        raise ValueError(f'non-cubic box {box.tolist()} is not supported by cubic ESP reference')
+    return float(box[0])
+
+def _wrap(x, L):
+    w = np.mod(x, L)
+    return np.where(w >= L, 0.0, w)
+
 def short_range(d, esp, x):
     """the ordinary pairs: ESP short range + LJ inside the cutoff, exceptions left out"""
-    N, L, rc = d['N'], d['box'][0], d['rc']
-    t = cKDTree(np.mod(x, L), boxsize=L)
+    N, L, rc = d['N'], _cubic_box(d), d['rc']
+    t = cKDTree(_wrap(x, L), boxsize=L)
     P = t.query_pairs(rc, output_type='ndarray'); i, j = P[:, 0], P[:, 1]
     lo = np.minimum(d['ei'], d['ej']).astype(np.int64); hi = np.maximum(d['ei'], d['ej']).astype(np.int64)
     keep = ~np.isin(np.minimum(i, j).astype(np.int64)*N + np.maximum(i, j), lo*N + hi)
@@ -50,7 +64,7 @@ def short_range(d, esp, x):
 
 def exceptions(d, esp, x):
     """each exception: its own Coulomb and LJ at full range, minus the mesh's g(r/rc)/r for the pair"""
-    N, L, rc = d['N'], d['box'][0], d['rc']
+    N, L, rc = d['N'], _cubic_box(d), d['rc']
     i, j = d['ei'], d['ej']
     dv = x[i] - x[j]; dv -= L*np.round(dv/L); r = np.sqrt((dv**2).sum(1)); s = r/rc
     assert (s < 1).all(), 'an exception pair past the cutoff: g(s) = 1 there, the formula below still holds but check'
@@ -67,9 +81,10 @@ def exceptions(d, esp, x):
 
 def nonbonded(d, esp):
     x = d['pos']
+    L = _cubic_box(d)
     Es, Fs, npairs = short_range(d, esp, x)
     Ex, Fx = exceptions(d, esp, x)
-    El, Fl = esp.long_range(np.mod(x, d['box'][0]), d['q'])
+    El, Fl = esp.long_range(_wrap(x, L), d['q'])
     Eself = -esp.split.chi(0.0)/d['rc']*(d['q']**2).sum()
     # a net charge Q: the uniform neutralising background, (Q^2/2V) lim_{k->0} (K_lr(k) - 4 pi/k^2)
     # = -(Q^2/2V) 2 pi rc^2 <x^2>_chi   (Ewald's -pi Q^2/(2 V alpha^2) is this with chi a Gaussian)

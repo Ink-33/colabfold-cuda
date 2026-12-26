@@ -41,7 +41,7 @@ def chains(pdb):
 
 def gpu_count():
     v = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if v: return len([x for x in v.split(",") if x])
+    if v is not None: return len([x for x in v.split(",") if x.strip()])
     r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
     return len([l for l in r.stdout.splitlines() if l.startswith("GPU")])
 
@@ -67,6 +67,8 @@ class Peak:
 
 
 def fold(args, gpus, flags, out):
+    out_path = Path(out)
+    out_path.unlink(missing_ok=True)
     cmd = [str(BIN)] + flags + [f"--out={out}"] + ([f"--gpus={gpus}"] if gpus > 1 else []) + \
           ([f"--model={args.model}"] if args.model else []) + ["--accept-model-terms=alphafold3"]
     t0 = time.time()
@@ -76,7 +78,7 @@ def fold(args, gpus, flags, out):
     log = r.stdout + r.stderr
     m = re.search(r"fold 1: trunk ([\d.]+) ms.*?diffusion ([\d.]+) ms.*?confidence ([\d.]+) ms, total ([\d.]+) ms", log)
     p = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.]+)", log)
-    res = {"gpus": gpus, "ok": r.returncode == 0 and Path(out).exists(), "wall_s": round(wall, 1),
+    res = {"gpus": gpus, "ok": r.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0, "wall_s": round(wall, 1),
            "peak_mib": dict(sorted(pk.peak.items()))}
     if m: res.update(trunk_ms=float(m[1]), diffusion_ms=float(m[2]), confidence_ms=float(m[3]), total_ms=float(m[4]))
     if p: res.update(plddt=float(p[1]), ptm=float(p[2]))
@@ -86,8 +88,14 @@ def fold(args, gpus, flags, out):
 
 def rmsd(a, b, chain_ids):
     r = subprocess.run([sys.executable, str(ROOT / "af3/score.py"), str(a), str(b), chain_ids], capture_output=True, text=True)
-    m = re.search(r"CA RMSD ([\d.]+)", r.stdout)
-    return float(m[1]) if m else None
+    if r.returncode != 0: return None
+    m = re.search(r"CA RMSD (\S+)", r.stdout)
+    if not m: return None
+    try:
+        value = float(m[1])
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def main():
@@ -110,7 +118,11 @@ def main():
         if gone:
             ap.error(f"{name} is gone: colabfold-cuda removed the hook it drove (its 6809482); "
                      "run on a machine with the GPUs, every GPU a rank (--gpus=N)")
+    if args.gpus < 0:
+        ap.error("--gpus must be non-negative")
     most = args.gpus or gpu_count()
+    if most < 1:
+        ap.error("no visible GPUs (set --gpus>=1 or check CUDA_VISIBLE_DEVICES)")
     out = (ROOT / args.out); out.mkdir(parents=True, exist_ok=True)
     if not args.skip_build:
         subprocess.run(["bash", "build.sh", "af3"], cwd=ROOT, check=True)
@@ -127,12 +139,14 @@ def main():
     for name, seq, tmpl, crystal, ids in cases:
         flags = [f"--sequence={seq}", "--seed=1", "--steps=100", f"--template={tmpl}"]
         tag = name.split()[0].lower()
-        one = fold(args, 1, flags, out / f"{tag}-1.pdb")
-        many = fold(args, most, flags, out / f"{tag}-{most}.pdb")
+        one_path = out / f"{tag}-1.pdb"
+        many_path = out / (f"{tag}-{most}.pdb" if most > 1 else f"{tag}-1b.pdb")
+        one = fold(args, 1, flags, one_path)
+        many = fold(args, most, flags, many_path)
         row = {"case": name, "one": one, "many": many}
-        if one["ok"]: row["one_vs_crystal"] = rmsd(out / f"{tag}-1.pdb", crystal, ids)
-        if many["ok"]: row["many_vs_crystal"] = rmsd(out / f"{tag}-{most}.pdb", crystal, ids)
-        if one["ok"] and many["ok"]: row["many_vs_one"] = rmsd(out / f"{tag}-{most}.pdb", out / f"{tag}-1.pdb", ids)
+        if one["ok"]: row["one_vs_crystal"] = rmsd(one_path, crystal, ids)
+        if many["ok"]: row["many_vs_crystal"] = rmsd(many_path, crystal, ids)
+        if one["ok"] and many["ok"]: row["many_vs_one"] = rmsd(many_path, one_path, ids)
         report["correctness"].append(row)
         print(json.dumps(row)[:400], flush=True)
     # scaling
@@ -168,6 +182,12 @@ def main():
                      f"{r.get('total_ms')} | {r.get('wall_s')} | {x} | {pk} | {r['ok']} |")
     (out / "multigpu-report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
+    comparisons = ("one_vs_crystal", "many_vs_crystal", "many_vs_one")
+    failed = (any(not c["one"]["ok"] or not c["many"]["ok"] or any(c.get(k) is None for k in comparisons)
+                  for c in report["correctness"])
+              or any(not r["ok"] for r in report["scaling"]))
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

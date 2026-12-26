@@ -65,6 +65,25 @@ def main():
             result = subprocess.run([*base, *flags, "--out=invalid.pdb"], cwd=work, capture_output=True)
             if not result.returncode or b"--embeddings-only" not in result.stderr:
                 raise AssertionError(flags)
+        loaded = subprocess.run(
+            [*base, "--load-pair-embedding=full_pair_embeddings.npy",
+             "--load-single-embedding=full_single_embeddings.npy", "--out=loaded.pdb"],
+            cwd=work, capture_output=True, check=True,
+        )
+        assert b"trunk: bypassed" in loaded.stdout
+        if not filecmp.cmp(work / "full.pdb", work / "loaded.pdb", shallow=False):
+            raise AssertionError("trunk-bypass PDB diverged from full fold")
+        for flags, msg in [
+            (["--load-pair-embedding=full_pair_embeddings.npy"], b"must be given together"),
+            (["--load-single-embedding=full_single_embeddings.npy"], b"must be given together"),
+            (["--load-pair-embedding=full_pair_embeddings.npy",
+              "--load-single-embedding=full_single_embeddings.npy", "--embeddings-only"], b"cannot be combined"),
+            (["--load-pair-embedding=full_single_embeddings.npy",
+              "--load-single-embedding=full_single_embeddings.npy"], b"shape mismatch"),
+        ]:
+            result = subprocess.run([*base, *flags, "--out=invalid_load.pdb"], cwd=work, capture_output=True)
+            if not result.returncode or msg not in result.stderr:
+                raise AssertionError((flags, result.returncode, result.stderr))
 
 
 if __name__ == "__main__":

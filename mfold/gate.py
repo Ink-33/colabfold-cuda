@@ -25,6 +25,7 @@ place or two down the ranking, so a moved number on a different GPU is a questio
 """
 import argparse
 import ast
+from decimal import Decimal
 import json
 import math
 import os
@@ -246,7 +247,8 @@ def main():
                 continue
             for k, v in sig.items():
                 was = base[case][k]
-                if not math.isfinite(v) or abs(v - was) > TOL:
+                # Subtract the recorded decimals so an exact 0.02 change remains within tolerance.
+                if not math.isfinite(v) or abs(Decimal(str(v)) - Decimal(str(was))) > Decimal(str(TOL)):
                     bad.append("%s %s: %.4f, baseline %.4f" % (case, k, v, was))
     if bad:
         print("\nFAILED")

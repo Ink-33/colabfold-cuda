@@ -335,11 +335,15 @@ __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, con
     else *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
   }
 }
+#include "outln90.cuh"
 template <class M, class TO, class TI = M, bool VG = false, bool Drop = false>
 inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,
                      const float* lnS, const float* lnO, TO* xn, size_t rows, oln::RowMask mask = {}) {
   if constexpr (!Drop && !VG) if (mask.keep)
     return outLn256<M, TO, TI, VG, true>(O, W, bias, msa, lnS, lnO, xn, rows, mask);
+  if constexpr (std::is_same_v<M, __nv_bfloat16> && std::is_same_v<TI, __nv_bfloat16> && !VG && !Drop) {
+    if (outln90::run(O, W, bias, msa, lnS, lnO, xn, rows)) return;
+  }
   if (rows <= 2048) {
     constexpr size_t smem16 = 2 * ((size_t)16 * oln::LDA * 2 + (size_t)oln::KC * oln::LDW * 2);
     outLn16K<M, TO, TI, VG, Drop><<<(unsigned)((rows + 15) / 16), 128, smem16, STREAM>>>(O, W, bias, msa, lnS, lnO, xn, rows, mask);
@@ -358,6 +362,8 @@ inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,
 // different amount each run, exact under compute-sanitizer, which moves every allocation. Both names are in no family.
 inline const char* const F8_COL_LN = "f8.col.xn";      // the row attention's emitted rows, for the column attention
 inline const char* const F8_TR_LN = "f8.tr.xnfull";    // the column attention's, for the transition
+inline const char* const F8_ROW_LN = "f8.row.xn";      // outer_product_mean's emitted rows, for the row attention
+inline const char* const ROW_LN = "ln.row.xn";         // 16-bit outer_product_mean's emitted rows, for the row attention
 // 🔴 ...AND THE bf16 PATH'S COLUMN-TO-TRANSITION ROWS TOO (an A100's, with no FP8): ftr.xnfull is asked for while the
 // column attention's output (fatt.o16, fatt.o) is still to be read, and ftr. and fatt. are not nested, so the two could
 // take one slot - the scribble (common.cuh, LF_SCRATCH_PROOF) moved 5CAJ's deep-alignment fold 45 A on the A100 itself,

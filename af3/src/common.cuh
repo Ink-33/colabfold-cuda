@@ -3,8 +3,10 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include "pair16.h"
 #include <cerrno>
 #include <charconv>
+#include <stdexcept>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -16,6 +18,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
+#include <numeric>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -33,15 +36,22 @@
 #include <sstream>
 #include <thread>
 #include <mutex>
+#include "bf16x2.cuh"
 // LF_TLS: thread_local in a binary that runs several folds on threads of one process (af2's --multi, which
 // defines it before including this), nothing anywhere else - AF3's helper threads read these as the process's
 #ifndef LF_TLS
 #define LF_TLS
 #endif
+// LF_HACC_SM89: under --approx, GeForce Blackwell's FP16-summing pair transitions and FP8 attention on Ada too (rdk, #264 and
+// #265, after R's #160-#162). On since FoldBench passed them on an L40S; --define=LF_HACC_SM89=0
+#ifndef LF_HACC_SM89
+#define LF_HACC_SM89 1
+#endif
 #include <condition_variable>
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "matrixjson.cuh"
 #include "../../cpp/featurise/weights_dir.h"   // --weights=, and its old spellings rewritten
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
@@ -52,6 +62,56 @@
 using half = __half;
 inline LF_TLS cublasHandle_t H;
 inline LF_TLS cudaStream_t STREAM = cudaStreamPerThread;
+// A SECOND STREAM for work a step can run beside its main chain (the denoiser's conditioning beside the atom encoder; a
+// block's transition beside its attention where the transition reads the block's input): its own cuBLAS handle and
+// workspace - cublasSetStream on H would drop H's workspace, which the graph capture needs, and two GEMMs at once cannot
+// share one. Side{after}: the launches that follow go to the second stream, starting once `after` (an event recorded on
+// the main stream) has passed; join() puts them back and makes the main stream wait for them. In a capture these are the
+// graph's edges; eager, real waits. The arithmetic is the main chain's own - only its order in time changes.
+struct SideStream { cudaStream_t s = nullptr; cublasHandle_t h = nullptr; cudaEvent_t ev[4] = {}; };
+inline SideStream& sideStream() {
+  static LF_TLS SideStream x;
+  if (!x.s) {
+    if (cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&x.h) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "no second stream\n"); exit(1); }
+    cublasSetStream(x.h, x.s);
+    cublasMath_t mode; if (cublasGetMathMode(H, &mode) == CUBLAS_STATUS_SUCCESS) cublasSetMathMode(x.h, mode);
+    void* ws = nullptr;
+    if (cudaMalloc(&ws, 64 << 20) != cudaSuccess || cublasSetWorkspace(x.h, ws, 64 << 20) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "no second stream's workspace\n"); exit(1); }
+    for (auto& e : x.ev) if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { fprintf(stderr, "no event\n"); exit(1); }
+  }
+  return x;
+}
+struct Side {
+  cudaStream_t mainS = nullptr; cublasHandle_t mainH = nullptr; cudaEvent_t done = nullptr; bool on = false;
+  Side() {}
+  Side(const Side&) = delete; Side& operator=(const Side&) = delete;      // (one owner: its destructor joins)
+  Side(cudaEvent_t after, cudaEvent_t doneEv) : mainS(STREAM), mainH(H), done(doneEv), on(true) {
+    SideStream& x = sideStream();
+    if (cudaStreamWaitEvent(x.s, after, 0) != cudaSuccess) { fprintf(stderr, "second stream: wait\n"); exit(1); }
+    STREAM = x.s; H = x.h;
+  }
+  // back to the main stream; wait: it waits here for the side's work (else the caller waits on `done` where it needs it)
+  void join(bool wait = true) {
+    if (!on) return;
+    on = false;
+    if (cudaEventRecord(done, STREAM) != cudaSuccess) { fprintf(stderr, "second stream: record\n"); exit(1); }
+    STREAM = mainS; H = mainH;
+    if (wait && cudaStreamWaitEvent(mainS, done, 0) != cudaSuccess) { fprintf(stderr, "second stream: join\n"); exit(1); }
+  }
+  ~Side() { join(); }
+};
+inline bool capturingNow() {
+  cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+  return cudaStreamIsCapturing(STREAM, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+}
+// whether this (captured) step may use the second stream: made in an EAGER step - cuBLAS cannot create a handle inside a
+// capture - so a step forks only once an eager one has run with the switch on
+inline LF_TLS bool SIDE_READY = false;
+inline bool sideForCapture(bool wanted) {
+  if (!wanted) return false;
+  if (!capturingNow()) { sideStream(); SIDE_READY = true; return false; }
+  return SIDE_READY;
+}
 // process-wide, NOT thread_local: af2's --multi folds several models on threads of one process, and a device-wide
 // synchronisation (cudaDeviceSynchronize, cudaFree, cudaMalloc) on one thread while another captures a graph breaks
 // the capture ("operation not permitted when stream is capturing"). A capture holds this; so does every such call
@@ -74,12 +134,15 @@ namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread
 // lfExit flushes the job's log, writes the job's .done with the code (serveJobs sets lfdone::path for the job it runs),
 // and _exits - so a client sees a failed job at once, and served.py the process gone. The job's log is also copied to the
 // process's own stderr (lfdone::console): cf-ef2 --batch's client is a thread of this process, and ends with it.
-namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int console = -1; }
+namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int console = -1; inline thread_local bool failThrows = false; }
 [[noreturn]] inline void lfExit(int code) {
   fflush(stdout); fflush(stderr);
   if (!lfdone::path.empty()) {
     std::string tmp = lfdone::path + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "%d\n", code); fclose(f); rename(tmp.c_str(), lfdone::path.c_str()); }
+    if (FILE* f = fopen(tmp.c_str(), "w")) {
+      const bool ok = fprintf(f, "%d\n", code) > 0;       // (a full disk: an empty .done read as 0, a success)
+      if (fclose(f) == 0 && ok) rename(tmp.c_str(), lfdone::path.c_str()); else unlink(tmp.c_str());
+    }
   }
   if (lfdone::console >= 0) {
     std::ifstream log(lfdone::log);
@@ -88,12 +151,48 @@ namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int consol
   _exit(code);
 }
 
+// Recoverable per-job failure: inside --serve (lfdone::path set), throw so the server cleans up the
+// job, writes its .done with `code`, and stays up for the next job; in a cold run, print and exit.
+struct JobFailure : std::runtime_error {
+  int code;
+  JobFailure(const std::string& msg, int c = 1) : std::runtime_error(msg), code(c) {}
+};
+[[noreturn]] inline void lfFailJob(const std::string& msg, int code = 1) {
+  if (lfdone::failThrows || !lfdone::path.empty()) throw JobFailure(msg, code);
+  fprintf(stderr, "%s\n", msg.c_str());
+  lfExit(code);
+}
+
 // a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
 // crashed the process when --out named a folder that did not exist)
 inline FILE* openOut(const std::string& path, const char* mode) {
   FILE* f = fopen(path.c_str(), mode);
-  if (!f) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+  if (!f) lfFailJob("Error: cannot write " + path + ": " + strerror(errno));
   return f;
+}
+// ...and closed: a write that failed on the way (a full disk, a quota) stops the job by name, where it left a truncated
+// file behind and the job reported success
+inline void closeOut(FILE* f, const std::string& path) {
+  const bool bad = ferror(f) != 0;
+  if (fclose(f) != 0 || bad) lfFailJob("Error: cannot write " + path + ": " + strerror(errno));
+}
+// one written file's bytes under a second name, by the kernel; false where it cannot (the caller writes that file itself, and
+// says what is wrong with it)
+inline bool copyWhole(const std::string& from, const std::string& to) {
+  struct stat a, b;
+  const int in = open(from.c_str(), O_RDONLY | O_CLOEXEC);
+  if (in < 0) return false;
+  bool ok = fstat(in, &a) == 0 && S_ISREG(a.st_mode) &&
+            (stat(to.c_str(), &b) != 0 || (S_ISREG(b.st_mode) && !(a.st_dev == b.st_dev && a.st_ino == b.st_ino)));
+  const int fd = ok ? open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666) : -1;
+  ok = fd >= 0;
+  for (off_t left = ok ? a.st_size : 0; ok && left > 0;) {
+    const ssize_t n = copy_file_range(in, nullptr, fd, nullptr, (size_t)left, 0);
+    ok = n > 0; left -= ok ? n : 0;
+  }
+  if (fd >= 0 && close(fd) != 0) ok = false;
+  close(in);
+  return ok;
 }
 // ---------------------------------------------------------------- process settings
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
@@ -102,8 +201,10 @@ inline FILE* openOut(const std::string& path, const char* mode) {
 // defaults). Nothing changes them afterwards.
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
+  bool fp8Asked = false;         // --fp8: cf-af3's 8-bit mode on a Hopper card (fp8TriHopper), which runs 16-bit unless asked
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
   bool f32 = false;              // --f32 (left in argv for the port's parser): the float32 reference arm - no FP8 form
+  int approx = 0;                // --approx[=1|2]: the software approximations a fold may take (approxAllowed(): 0, none)
 };
 inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
 inline const ProcessSettings& proc() { return processSettingsHeld(); }
@@ -122,31 +223,110 @@ inline void noteFastRetired() {
   if (!said) fprintf(stderr, "--fast is retired (it named the default, the one precision path) and is ignored\n");
   said = true;
 }
-// A served job's precision flag, against its server's path (f32: started with --f32): 0 not one, 1 taken (it changes
-// nothing), -1 refused (said why). A job cannot switch the path: the weights and every buffer are laid out for it.
+// --approx, --approx=<0|1|2>: the level it names, else -1. 0 is the default - no software approximation of a function or
+// an algorithm (fast-math and the 16-bit activations are the precision path, not an approximation); 1 opts in to those
+// that passed their own gate, 2 to the experimental ones as well (and everything 1 takes). Orthogonal to --no-fp8,
+// refused with --f32 (the reference has none). A process's level, fixed at its start like --no-fp8: an approximation
+// may pick its kernels or lay out its weights by it, so a served job asks for the server's level or is refused.
+inline int approxFlagLevel(const char* f) {
+  if (!strcmp(f, "--approx")) return 1;
+  if (strncmp(f, "--approx=", 9) || !f[9] || f[10] || f[9] < '0' || f[9] > '2') return -1;
+  return f[9] - '0';
+}
+inline bool isApproxFlag(const char* f) { return !strcmp(f, "--approx") || !strncmp(f, "--approx=", 9); }
+inline bool fp8Tensor();
+inline int ccOf();
+// 🔴 A JOB'S --no-fp8, --fp8 AND --mem: the process's own flags, which a client (--server=) used to take out of its
+// OWN argv (processSettings) and so never sent - `cf-af3 --server=<dir> --no-fp8` folded with FP8 and said nothing
+// (reported by Anthropic). A client sends them now and the server answers here: taken where the server already folds
+// that way, refused by name where it does not (a job cannot switch it: the server's kernels and weights are chosen for
+// it), and --mem, a whole process's report, is the server's.
+inline int jobProcessFlag(const std::string& f) {
+  if (f == "--no-fp8") {
+    if (fp8Tensor() || proc().fp8Asked) { fprintf(stderr, "--no-fp8: this server folds with FP8 forms on this card - start one with --no-fp8 for this fold\n"); return -1; }
+    return 1;      // (the server's own --no-fp8, its --f32, or a card with no FP8 form: the fold it would be anyway)
+  }
+  if (f == "--fp8") {      // (a Hopper or an Ampere card folds in 8-bit where its server was started with --fp8; the other FP8 cards unless --no-fp8)
+    if (proc().fp8Asked) return 1;
+    if (proc().noFp8 || ccOf() == 90 || (ccOf() >= 80 && ccOf() < 89)) { fprintf(stderr, "--fp8: this server folds without the 8-bit mode - start one with --fp8 for this fold\n"); return -1; }
+    return 1;
+  }
+  if (f == "--mem") { fprintf(stderr, "--mem: a report of the whole server's device memory - start the server with --mem\n"); return -1; }
+  return 0;
+}
+// A served job's precision flag, against its server's path (f32: started with --f32; --approx: the level it was
+// started at): 0 not one, 1 taken (it changes nothing), -1 refused (said why). A job cannot switch the path: the
+// weights and every buffer are laid out for it.
 inline int jobPrecisionFlag(const std::string& f, bool f32) {
+  if (int p = jobProcessFlag(f)) return p;
   if (f == "--fast") { noteFastRetired(); return 1; }
+  if (isApproxFlag(f.c_str())) {
+    int lv = approxFlagLevel(f.c_str());
+    if (lv < 0) { fprintf(stderr, "%s: --approx takes a level, 0, 1 or 2\n", f.c_str()); return -1; }
+    if (lv != processSettingsHeld().approx) {
+      fprintf(stderr, "%s: this server folds at --approx=%d - start one with %s for this fold\n", f.c_str(),
+              processSettingsHeld().approx, f.c_str());
+      return -1;
+    }
+    return 1;
+  }
   if (f != "--f32" && f != "--exact") return 0;   // (--exact: --f32's old name)
   if (!f32) { fprintf(stderr, "--f32: this server folds on the default path - start one with --f32 for this fold\n"); return -1; }
   return 1;
+}
+// The Hopper kernels' spelling of the --approx level (approxAllowed, below): allowApprox, a software approximation or a GEMM summing
+// in f16; allowLegacyApprox, those a port has always run - the AF2 and ESMFold2 builds', whose kernels predate the flag
+#include "hacc.h"
+namespace lfmath {
+inline bool MANAGED = false;                        // (cf-af3 sets it: every approximation of its asks for --approx)
+inline bool allowApprox() { return processSettingsHeld().approx > 0; }
+inline bool allowLegacyApprox() { return !MANAGED || allowApprox(); }
+}
+namespace fl90 {
+inline uint8_t* v8tScratch(size_t need) {
+  static LF_TLS uint8_t* buf = nullptr;
+  static LF_TLS size_t cap = 0;
+  if (need > cap && !capturingNow()) {
+    uint8_t* nb = nullptr;
+    if (cudaMalloc(&nb, need) == cudaSuccess) {
+      if (buf) CK(cudaFree(buf));
+      buf = nb; cap = need;
+    } else {
+      cudaGetLastError();
+    }
+  }
+  return need <= cap ? buf : nullptr;
+}
 }
 inline void processSettings(int& argc, char** argv, bool fp8ByDefault = true) {
   lf::canonicalWeightsArgs(argc, argv);
   ProcessSettings& s = processSettingsHeld();
   s.noFp8 = !fp8ByDefault;
+  // a client (--server=<dir>) folds nothing itself: the process's flags are its job's, left in argv to be sent to the
+  // server, which takes or refuses each (jobProcessFlag)
+  bool client = false;
+  for (int i = 1; i < argc; ++i) client |= !strncmp(argv[i], "--server=", 9);
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
-    else if (!fp8ByDefault && !strcmp(argv[i], "--fp8")) s.noFp8 = false;
+    if (client && (!strcmp(argv[i], "--no-fp8") || !strcmp(argv[i], "--fp8") || !strcmp(argv[i], "--mem") || isApproxFlag(argv[i]))) argv[kept++] = argv[i];
+    else if (!strcmp(argv[i], "--no-fp8")) { s.noFp8 = true; s.fp8Asked = false; }
+    else if (!strcmp(argv[i], "--fp8")) { s.noFp8 = false; s.fp8Asked = true; }
     else if (!strcmp(argv[i], "--mem")) s.mem = true;
     else if (!strcmp(argv[i], "--fast")) noteFastRetired();
     else if (!strcmp(argv[i], "--f32")) { s.f32 = true; argv[kept++] = argv[i]; }
     else if (!strcmp(argv[i], "--exact")) { s.f32 = true; argv[kept++] = const_cast<char*>("--f32"); }   // (--f32's old name)
+    else if (isApproxFlag(argv[i])) {
+      s.approx = approxFlagLevel(argv[i]);
+      if (s.approx < 0) { fprintf(stderr, "%s: --approx takes a level, 0, 1 or 2\n", argv[i]); exit(2); }
+    }
     else argv[kept++] = argv[i];
   }
+  if (s.f32 && s.approx > 0) { fprintf(stderr, "--approx=%d with --f32: the float32 reference takes no approximation\n", s.approx); exit(2); }
   argc = kept;
   argv[argc] = nullptr;
 }
+// May a fold take an approximation of this level (1: one that passed its own gate, 2: an experimental one)?
+inline bool approxAllowed(int level) { return proc().approx >= level; }
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of
@@ -268,13 +448,23 @@ inline void trim() {     // (every kept buffer unmapped, and the idle pieces bac
 // CARD_FREE_KEPT free of them: given back to it after each synchronised release, and asked of it before a new piece
 static constexpr size_t CARD_FREE_KEPT = (size_t)1 << 30;
 inline size_t cardFree() { size_t f, t; CK(cudaMemGetInfo(&f, &t)); return f; }
+// ...but not the same pieces over and over: where a stage's own buffers dip into the kept gigabyte, every block gave them
+// back and its next buffers created them again - OpenBind-0 at 1,025 tokens in 6 GB, from the third fold of a process, 26
+// pieces a triangle, the device idle for two thirds of a 17.3 s trunk. Once CHURNED pieces have been created again (some
+// blocks: their kernels have been launched) the card keeps CARD_FREE_CHURNED only, until the stage ends (releaseScratch()).
+// Idle pieces are free memory to every size chosen, so no size changes with it
+static constexpr size_t CARD_FREE_CHURNED = (size_t)128 << 20;
+static constexpr size_t CHURNED = 128;
+inline LF_TLS size_t RELEASED = 0, RECREATED = 0;    // this stage's pieces given to the card and not created again; created again
 inline void releaseIdle(size_t want) {     // (idle pieces back to the card until it has `want` free)
-  while (!IDLE.empty() && cardFree() < want) { calls().release(IDLE.back()); IDLE.pop_back(); ++MEM_GEN; }
+  while (!IDLE.empty() && cardFree() < want) { calls().release(IDLE.back()); IDLE.pop_back(); ++MEM_GEN; ++RELEASED; }
 }
-inline void keepCardFree() {     // (the caller has waited for the device: nothing reads a kept buffer)
-  if (cardFree() >= CARD_FREE_KEPT) return;
-  releaseIdle(CARD_FREE_KEPT);
-  while (cardFree() < CARD_FREE_KEPT && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); releaseIdle(CARD_FREE_KEPT); }
+inline void keepCardFree(bool stageEnd = false) {     // (the caller has waited for the device: nothing reads a kept buffer)
+  if (stageEnd) RELEASED = RECREATED = 0;
+  const size_t want = RECREATED >= CHURNED ? CARD_FREE_CHURNED : CARD_FREE_KEPT;
+  if (cardFree() >= want) return;
+  releaseIdle(want);
+  while (cardFree() < want && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); releaseIdle(want); }
 }
 inline void giveBack(void* p) {    // (the caller has waited for the device: nothing reads it)
   Buf& b = BUFS[p];
@@ -303,6 +493,7 @@ inline cudaError_t take(void** p, size_t bytes) {
     if (r == CUDA_ERROR_OUT_OF_MEMORY) { CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0)); r = c.create(&h, PAGE, &prop, 0); }
     if (r != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
     b.held.push_back(h);
+    if (RELEASED) { --RELEASED; ++RECREATED; }
   }
   CUdeviceptr base = 0;
   if (c.reserve(&base, span, PAGE, 0, 0) != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
@@ -333,6 +524,7 @@ inline LF_TLS size_t MEM_BALLAST = 0;
 // it does not (AF2, ESMFold2) - an eighth of the card kept 5 GB spare on a 40 GB A100 and 12 on a 96 GB card, which at
 // 256 tokens declined three whole forms of under 1 GB together with 4 GB free (1.03x that fold)
 inline LF_TLS size_t MEM_RESERVE = 0;
+// (the fraction counts only where MEM_RESERVE is 0: under AF3's families every caller's, foldFits' too, is the fixed amount)
 inline size_t spareKept(size_t total, int fraction) { return MEM_RESERVE ? MEM_RESERVE : total / fraction; }
 // 🔴 ON A GPU THAT SHARES THE HOST'S MEMORY (a DGX Spark's GB10: cudaDevAttrIntegrated) cudaMemGetInfo's free memory is
 // Linux's MemFree, which leaves out the file cache the kernel gives back on demand - 52.9 GB "free" with 124 GB
@@ -397,9 +589,20 @@ template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
 // ...and for a small buffer kept for the process (a kernel's packed weights, a scale, a counter), first made wherever its kernel first
 // runs, which may be inside a graph capture: there nothing may wait for the device, so only what the pools can give back without one. From
 // the plain cudaMalloc 16 MB was refused with 11 GB idle in the pools: OpenDDE at 2,199 tokens on an L40S, "out of memory"
+// (the trunk is captured in the thread-local mode, in which an allocation or a wait on another stream is refused: "operation not
+// permitted when stream is capturing". Inside this scope the thread's mode is relaxed; outside a capture it does nothing)
+struct CaptureRelaxed {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed; bool on = false;
+  CaptureRelaxed() {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone; CK(cudaStreamIsCapturing(STREAM, &st));
+    if ((on = st != cudaStreamCaptureStatusNone)) CK(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  ~CaptureRelaxed() { if (on) cudaThreadExchangeStreamCaptureMode(&mode); }
+  CaptureRelaxed(const CaptureRelaxed&) = delete; CaptureRelaxed& operator=(const CaptureRelaxed&) = delete;
+};
 template <class P> cudaError_t keptMalloc(P** p, size_t bytes) {
-  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
-  if (capturing == cudaStreamCaptureStatusNone) return devMalloc(p, bytes);
+  CaptureRelaxed scope;
+  if (!scope.on) return devMalloc(p, bytes);
   ++MEM_GEN;
   cudaError_t e = lfMalloc((void**)p, bytes);
   if (e == cudaErrorMemoryAllocation && (poolIdle() || pages::idle())) {
@@ -593,12 +796,99 @@ inline FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) 
 }
 inline void closeNpy(FILE* f, const std::string& path) {
   bool failed = ferror(f);
-  if (fclose(f) || failed) { fprintf(stderr, "cannot finish writing %s\n", path.c_str()); lfExit(1); }
+  if (fclose(f) || failed) lfFailJob("cannot finish writing " + path);
 }
 inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
   FILE* f = openNpy(path, shape);
   fwrite(data.data(), sizeof(float), data.size(), f);
   closeNpy(f, path);
+}
+// Stream a C-order float32 .npy file directly into device memory in fixed 16 MiB chunks so peak host RAM stays O(1).
+inline bool readNpyToDevice(const std::string& path, float* dst, const std::vector<size_t>& expectedShape,
+                            cudaStream_t stream = STREAM) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) { fprintf(stderr, "cannot open %s\n", path.c_str()); return false; }
+  unsigned char magic[8];
+  if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "\x93NUMPY", 6) != 0) {
+    fprintf(stderr, "%s: not a .npy file\n", path.c_str()); fclose(f); return false;
+  }
+  uint32_t headerLen = 0;
+  if (magic[6] == 1) {
+    uint16_t h16 = 0;
+    if (fread(&h16, 2, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); fclose(f); return false; }
+    headerLen = h16;
+  } else if (magic[6] == 2 || magic[6] == 3) {
+    if (fread(&headerLen, 4, 1, f) != 1) { fprintf(stderr, "%s: truncated header length\n", path.c_str()); fclose(f); return false; }
+  } else {
+    fprintf(stderr, "%s: unsupported .npy version %u.%u\n", path.c_str(), (unsigned)magic[6], (unsigned)magic[7]);
+    fclose(f); return false;
+  }
+  std::string hdr(headerLen, '\0');
+  if (fread(hdr.data(), 1, headerLen, f) != headerLen) {
+    fprintf(stderr, "%s: truncated header\n", path.c_str()); fclose(f); return false;
+  }
+  const bool f32 = hdr.find("'<f4'") != std::string::npos || hdr.find("\"<f4\"") != std::string::npos ||
+                   hdr.find("'=f4'") != std::string::npos || hdr.find("\"=f4\"") != std::string::npos ||
+                   hdr.find("'|f4'") != std::string::npos || hdr.find("\"|f4\"") != std::string::npos;
+  if (!f32) {
+    fprintf(stderr, "%s: expected float32 (<f4) .npy, got header: %s\n", path.c_str(), hdr.c_str());
+    fclose(f); return false;
+  }
+  if (hdr.find("'fortran_order': False") == std::string::npos && hdr.find("\"fortran_order\": False") == std::string::npos) {
+    fprintf(stderr, "%s: expected C-order (fortran_order: False) .npy\n", path.c_str()); fclose(f); return false;
+  }
+  size_t sp = hdr.find("'shape'");
+  if (sp == std::string::npos) sp = hdr.find("\"shape\"");
+  size_t lp = sp == std::string::npos ? std::string::npos : hdr.find('(', sp);
+  size_t rp = lp == std::string::npos ? std::string::npos : hdr.find(')', lp);
+  if (lp == std::string::npos || rp == std::string::npos) {
+    fprintf(stderr, "%s: cannot parse shape from header\n", path.c_str()); fclose(f); return false;
+  }
+  std::vector<size_t> got;
+  std::string body = hdr.substr(lp + 1, rp - lp - 1);
+  for (size_t pos = 0; pos < body.size(); ) {
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == ',' || body[pos] == '\t')) ++pos;
+    if (pos >= body.size()) break;
+    char* end = nullptr;
+    unsigned long long d = strtoull(body.c_str() + pos, &end, 10);
+    if (end == body.c_str() + pos) { fprintf(stderr, "%s: invalid shape tuple\n", path.c_str()); fclose(f); return false; }
+    got.push_back((size_t)d);
+    pos = (size_t)(end - body.c_str());
+  }
+  if (got != expectedShape) {
+    auto fmt = [](const std::vector<size_t>& v) {
+      std::string r = "(";
+      for (size_t i = 0; i < v.size(); ++i) r += (i ? ", " : "") + std::to_string(v[i]);
+      return r + ")";
+    };
+    fprintf(stderr, "%s: shape mismatch, got %s expected %s\n", path.c_str(), fmt(got).c_str(), fmt(expectedShape).c_str());
+    fclose(f); return false;
+  }
+  size_t total = 1;
+  for (size_t d : expectedShape) {
+    if (d && total > SIZE_MAX / d) { fprintf(stderr, "%s: shape overflow\n", path.c_str()); fclose(f); return false; }
+    total *= d;
+  }
+  constexpr size_t kChunk = 4u << 20;  // 4M floats = 16 MiB
+  std::vector<float> buf(std::min(total, kChunk));
+  size_t offset = 0;
+  while (offset < total) {
+    size_t want = std::min(buf.size(), total - offset);
+    size_t gotN = fread(buf.data(), sizeof(float), want, f);
+    if (gotN != want) {
+      fprintf(stderr, "%s: truncated data (read %zu of %zu floats)\n", path.c_str(), offset + gotN, total);
+      fclose(f); return false;
+    }
+    CK(cudaMemcpyAsync(dst + offset, buf.data(), want * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
+    offset += want;
+  }
+  if (fgetc(f) != EOF) {
+    fprintf(stderr, "%s: unexpected trailing bytes after %zu floats\n", path.c_str(), total);
+    fclose(f); return false;
+  }
+  fclose(f);
+  return true;
 }
 // ---------------------------------------------------------------- af3-any-model's published blobs
 // sokrypton/af3-any-model on Hugging Face publishes each model as ONE zstd-compressed stream of haiku records
@@ -954,27 +1244,47 @@ struct Model {
   std::map<std::string, Entry> index;
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
-  void load(const std::string& dir) {
+  bool tryLoad(const std::string& dir, std::string& err) {
     std::ifstream idx(dir + "/model.idx");
-    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); lfExit(1); }
-    int seg = (int)segs.size();
+    if (!idx) { err = "no " + dir + "/model.idx"; return false; }
+    const int seg = (int)segs.size();
+    auto rollback = [&](int fd, const std::string& msg) {
+      if (fd >= 0) close(fd);
+      for (auto it = index.begin(); it != index.end();) {
+        if (it->second.seg == seg) it = index.erase(it);
+        else ++it;
+      }
+      err = msg;
+      return false;
+    };
     std::string line;
     while (std::getline(idx, line)) {
-      std::istringstream in(line); char kind; std::string name; in >> kind >> name;
+      if (line.empty()) continue;
+      std::istringstream in(line); char kind = 0; std::string name;
+      if (!(in >> kind >> name)) return rollback(-1, "malformed line in " + dir + "/model.idx");
       Entry e{kind, 0, 0, 0, seg};
-      if (kind == 'm') in >> e.value; else in >> e.offset >> e.length;
-      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
+      if (kind == 'm') {
+        if (!(in >> e.value)) return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
+      } else {
+        if (!(in >> e.offset >> e.length))
+          return rollback(-1, "malformed tensor line for " + name + " in " + dir + "/model.idx");
+      }
+      if (index.count(name)) return rollback(-1, name + " is in two model directories");
       index[name] = e;
     }
     // neither read nor mapped yet (a 1.4 GB read into a host vector was 1.7 s of every run)
     int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); lfExit(1); }
-    struct stat st; fstat(fd, &st);
+    if (fd < 0) return rollback(-1, "no " + dir + "/model.bin");
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) return rollback(fd, "cannot stat " + dir + "/model.bin");
     size_t bytes = (size_t)st.st_size;
     Segment sg{nullptr, bytes, nullptr};
     sg.fd = fd;
+    const size_t maxWords = bytes / 4;
     std::vector<Entry*> ts;
     for (auto& [name, e] : index) if (e.seg == seg && e.kind != 'm') {
+      if (e.length > maxWords || e.offset > maxWords - e.length)
+        return rollback(fd, dir + "/model.bin is shorter than its index");
       if (hostOnly.count(name)) { e.devOffset = DROPPED; continue; }      // (read on the host alone: no device copy)
       ts.push_back(&e);
     }
@@ -984,17 +1294,25 @@ struct Model {
       if (!sg.runs.empty() && e->offset < end) {
         const Run& r = sg.runs.back();
         e->devOffset = (r.dst + (e->offset * 4 - r.src)) / 4;
-        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); lfExit(1); }
+        if (e->offset + e->length > end) return rollback(fd, dir + "/model.bin: overlapping tensors");
         continue;
       }
+      if (at > SIZE_MAX - 3) return rollback(fd, dir + "/model.bin index overflow");
       at = (at + 3) / 4 * 4;
+      if (e->length > SIZE_MAX / 4 || at > SIZE_MAX / 4 - e->length)
+        return rollback(fd, dir + "/model.bin device size overflow");
       e->devOffset = at;
       sg.runs.push_back({e->offset * 4, at * 4, e->length * 4});
       at += e->length; end = e->offset + e->length;
-      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); lfExit(1); }
+      if (end > maxWords) return rollback(fd, dir + "/model.bin is shorter than its index");
     }
     sg.deviceBytes = at * 4;
     segs.push_back(sg);
+    return true;
+  }
+  void load(const std::string& dir) {
+    std::string err;
+    if (!tryLoad(dir, err)) { fprintf(stderr, "%s\n", err.c_str()); lfExit(1); }
   }
   // af3-any-model's blob in `dir` (and a companion <model>.lm.npz beside it) under `prefix/`: every record as
   // `prefix/<scope>/<name>` with its rank and dims (`#r`, `#k`).
@@ -1333,16 +1651,20 @@ struct Model {
   // returns the names it held so the caches keyed on them can be cleared too
   std::vector<std::string> unload(int seg) {
     std::vector<std::string> names;
+    if (seg < 0) return names;
     for (auto it = index.begin(); it != index.end();) {
-      if (it->second.seg == seg) { names.push_back(it->first); it = index.erase(it); }
+      if (it->second.seg >= seg) { names.push_back(it->first); it = index.erase(it); }
       else ++it;
     }
-    Segment& s = segs[seg];
-    if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
-    for (auto& [g, h] : s.halfMirrors) lfFree(h);
-    s.halfMirrors.clear();
-    if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
-    if (s.fd >= 0) { close(s.fd); s.fd = -1; }
+    for (size_t si = (size_t)seg; si < segs.size(); ++si) {
+      Segment& s = segs[si];
+      if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
+      for (auto& [g, h] : s.halfMirrors) lfFree(h);
+      s.halfMirrors.clear();
+      if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
+      if (s.fd >= 0) { close(s.fd); s.fd = -1; }
+    }
+    if ((size_t)seg < segs.size()) segs.resize((size_t)seg);
     return names;
   }
   // the whole directory's device copy now (af3 --wait-input does this while the input is exported)
@@ -1574,7 +1896,7 @@ inline void releaseScratch() {
   ++SCRATCH_RELEASES; ++MEM_GEN;
   CK(lfDeviceSynchronize());
   for (auto& [name, slot] : SCRATCH) { if (slot.first) scratchFree(slot.first); slot = {nullptr, 0}; }
-  pages::keepCardFree();
+  pages::keepCardFree(true);
 }
 // Each phase gets the card to itself: a stage's own scratch is given back when the stage is done, at every size. (It
 // was only where the pair was over 128 MB - 512 tokens at 128 channels - so a 512-token fold held its trunk's scratch
@@ -1590,6 +1912,21 @@ inline void releaseScratch() {
 // 12.8 s at 765. AF2 and ESMFold2 (0) keep the 64th until measured. Under it the trunk gives each stage's scratch
 // back between stages, which costs the recycles their graph and a reallocation a pass.
 inline LF_TLS double SHORT_PAIR_TIMES = 0;
+// AF3 on its fast single-GPU path with a bf16 pair (pairStays16 with --fast's keep16, AlphaFold 3's own dialect, 128
+// pair channels): SHORT_PAIR_FAST_TIMES (8x), with SHORT_PAIR_COLD_KEEP held back on a process's first fold (OPUS #200).
+constexpr double SHORT_PAIR_FAST_TIMES = 8;
+inline LF_TLS size_t SHORT_PAIR_COLD_KEEP = 0;
+inline double shortPairTimesFor(bool qualifies, size_t n = 0, size_t atoms = 0) {
+  if (!qualifies) return 18;
+  const double pairBytes = (double)n * n * 128 * 4, extra = atoms > 8 * n ? (double)(atoms - 8 * n) * 67e3 : 0;
+  return SHORT_PAIR_FAST_TIMES + (pairBytes > 0 ? extra / pairBytes : 0);
+}
+inline bool af3OwnDialect() {
+  for (const char* f : { "groupedOuterProduct", "msaDoubleAddPair", "pairMixer", "protenixScores", "if2ProfileMsa",
+                         "structuralTokens", "perAtomHeadsByRank" })
+    if (M.flag(std::string("trunk.dialect.") + f)) return false;
+  return true;
+}
 // several GPUs: the room every rank decides by, the least of theirs taken at one point of the fold (af3.cu) - each
 // measuring its own at its own first ask, 10,127 tokens on 8 x A100 had rank 0 at 26.1 GB and the rest at 29.3, and a
 // rank that alone takes the short-of-room paths (the trunk not captured, its exchange buffers given back - collective)
@@ -1610,14 +1947,23 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES + SHORT_PAIR_COLD_KEEP;
   return f > keep ? f - keep : 0;
 }
+// A shared slot can be larger than the operand that will reuse it. A sized
+// request credits only that operand, now and in subsequent checks in the same phase.
+struct ScratchUse {
+  std::string name;
+  size_t limit;
+  ScratchUse(const char* n, size_t bytes = SIZE_MAX) : name(n), limit(bytes) {}
+};
 // (the memory levers' record: see lever, below)
 struct LeverAsk {
   std::string phase;      // the phase that first asked
   // the fold's decision (lever): taken for up to `reserved` bytes, held under these scratch names
-  bool decided = false, taken = false; size_t reserved = 0; std::vector<std::string> held;
+  bool decided = false, taken = false, sized = false;
+  size_t reserved = 0;
+  std::vector<ScratchUse> held;
 };
 inline LF_TLS std::map<std::string, LeverAsk> LEVERS;
 inline LF_TLS const char* MEM_PHASE = "setup";
@@ -1627,6 +1973,7 @@ inline LF_TLS const char* MEM_PHASE = "setup";
 // measured 58.4 GB where 9oeg cold measures 73.3, took every short-of-room path, and folded pTM 0.5025 against 0.4711)
 inline LF_TLS size_t SHORT_PAIR_OWN = 0;
 inline bool shortPair(size_t pairs, int C) {
+  { static const bool forced = false; if (forced) return true; }     // (a test aid: every short-of-room path at any size)
   if (SHORT_PAIR_TIMES > 0) {
     size_t& own = SHORT_PAIR_OWN;
     if (!SHORT_PAIR_ROOM && !own) {
@@ -1683,22 +2030,50 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
   }
   if (synced) pages::keepCardFree();
 }
+// Stream-ordered release for single-stream scratch (on STREAM only): frees cudaMallocFromPoolAsync buffers via
+// cudaFreeAsync(p, STREAM) without stalling the host on lfDeviceSynchronize(), while preserving exact pool reuse and
+// addresses. Falls back to synchronous releaseScratch() if any matching buffer is in pages::BUFS (SCRATCH_DIRECT).
+inline void releaseScratchStream(std::initializer_list<const char*> names) {
+  static const bool on = true;
+  if (!on) { releaseScratch(names); return; }
+  cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone) return;
+  std::set<std::string> slots, kept;
+  for (auto& [name, k] : SHARED_SLOT) {
+    if (scratchNameMatches(name, names)) slots.insert("slot." + std::to_string(k));
+    else if (SLOT_CAPTURED.count(k)) kept.insert("slot." + std::to_string(k));
+  }
+  for (auto& k : kept) slots.erase(k);
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first) continue;
+    if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
+    if (pages::BUFS.count(slot.first)) { releaseScratch(names); return; }
+  }
+  bool any = false;
+  for (auto& [name, slot] : SCRATCH) {
+    if (!slot.first) continue;
+    if (!scratchNameMatches(name, names) && !slots.count(name)) continue;
+    if (!any) { any = true; ++SCRATCH_RELEASES; ++MEM_GEN; }
+    CK(cudaFreeAsync(slot.first, STREAM));
+    slot = {nullptr, 0};
+  }
+}
 // Whether `bytes` more would fit on the card now with an eighth of it to spare - for the memory levers that
 // cost time (blocked contractions, recomputed biases), which only a short card should pay. Scratch held
 // under any of `held` already counts toward it, since the whole form would reuse it.
 inline LF_TLS std::map<std::pair<size_t, std::string>, bool> ROOM_ANSWERED;     // (a request -> the eager answer)
-inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) {
-  std::pair<size_t, std::string> asked{bytes, held.size() ? *held.begin() : ""};
+inline bool roomFor(size_t bytes, std::initializer_list<ScratchUse> held = {}) {
+  std::pair<size_t, std::string> asked{bytes, held.size() ? held.begin()->name : ""};
   const void* seen[16]; int nSeen = 0;
-  for (const char* p : held) {
-    auto it = SCRATCH.find(heldAs(p));
+  for (const auto& h : held) {
+    auto it = SCRATCH.find(heldAs(h.name));
     if (it == SCRATCH.end()) continue;
     const void* ptr = &it->second;
     bool dup = false;
     for (int i = 0; i < nSeen; ++i) if (seen[i] == ptr) { dup = true; break; }
     if (dup) continue;
     if (nSeen < 16) seen[nSeen++] = ptr;
-    bytes -= std::min(bytes, it->second.second);
+    bytes -= std::min(bytes, std::min(h.limit, it->second.second));
   }
   // 🔴 inside a capture: only what the eager pass already holds. The held scratch is subtracted above, so where the
   // eager pass (nothing held yet) answered "no room" and sized a chunk, the captured pass would see that chunk
@@ -1738,14 +2113,14 @@ inline size_t othersReserved(const std::string& name) {
     size_t live = 0;
     std::set<std::string> seen;
     for (auto& h : l.held) {
-      auto it = SCRATCH.find(heldAs(h));
-      if (it != SCRATCH.end() && seen.insert(it->first).second) live += it->second.second;
+      auto it = SCRATCH.find(heldAs(h.name));
+      if (it != SCRATCH.end() && seen.insert(it->first).second) live += std::min(h.limit, it->second.second);
     }
     out += l.reserved > live ? l.reserved - live : 0;
   }
   return out;
 }
-inline bool lever(const char* name, size_t bytes, std::initializer_list<const char*> held = {}) {
+inline bool lever(const char* name, size_t bytes, std::initializer_list<ScratchUse> held = {}, bool sized = false) {
   bool yes;
   LeverAsk& l = LEVERS[name];
   if (l.decided && (!l.taken || bytes <= l.reserved)) yes = l.taken;
@@ -1753,15 +2128,30 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<const ch
   if (proc().mem && !l.decided) fprintf(stderr, "  memory lever %s %.3f GB: %s\n", name, bytes / 1e9, yes ? "whole" : "chunks");
   if (!l.decided || yes) {
     l.decided = true; l.taken = yes;
-    if (yes) { l.reserved = std::max(l.reserved, bytes); for (const char* h : held) l.held.push_back(h); }
+    if (yes) {
+      // A sized plan describes the complete allocation at the high-water mark.
+      // Do not pool its credits with a different (e.g. fallback) layout.
+      if (sized || l.sized) {
+        if (bytes > l.reserved) { l.held.assign(held); l.sized = sized; }
+      } else l.held.insert(l.held.end(), held);
+      l.reserved = std::max(l.reserved, bytes);
+    }
   }
   if (l.phase.empty()) l.phase = MEM_PHASE;
   return yes;
 }
+inline bool leverForScratch(const char* name, std::initializer_list<ScratchUse> buffers) {
+  size_t bytes = 0;
+  for (const auto& h : buffers) {
+    if (h.limit >= SIZE_MAX - bytes) return false;   // no unbounded entries in a sized request
+    bytes += h.limit;
+  }
+  return lever(name, bytes, buffers, true);
+}
 // how many rows of `perRow` bytes (up to `most`) what is free allows, `keep` of the card left spare
-inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep) {
+inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep, bool includeFloor = true) {
   size_t f, t; deviceMemInfo(&f, &t);
-  const size_t taken = keep + othersReserved(name) + LEVER_FLOOR;     // (a chunk sized to the room leaves the block's b room: LEVER_FLOOR)
+  const size_t taken = keep + othersReserved(name) + (includeFloor ? LEVER_FLOOR : 0); // (a chunk sized to the room leaves the block's b room: LEVER_FLOOR)
   const size_t spare = f > taken ? f - taken : 0;
   const size_t rows = std::min(spare / std::max<size_t>(perRow, 1), most);
   if (proc().mem) fprintf(stderr, "  memory rows %s: %zu of %zu\n", name, rows, most);
@@ -1881,9 +2271,131 @@ inline bool hopperKernels() {
   cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
   return a.maxThreadsPerBlock == 32;
 }
+// PROGRAMMATIC DEPENDENT LAUNCH (Hopper, opus-55-opt-h100): a kernel launched by pdlLaunch may start while the kernel before it
+// on the stream drains; it must PDL_WAIT() before it touches any global memory an earlier kernel wrote or reads (and before any
+// write an earlier kernel could still read). Its PDL_TRIGGER() lets the NEXT pdlLaunch'd kernel start - placed after the wait, so
+// at most one kernel runs ahead. Both are no-ops in a kernel launched the ordinary way.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define PDL_TRIGGER() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#else
+#define PDL_WAIT() do {} while (0)
+#define PDL_TRIGGER() do {} while (0)
+#endif
+inline bool pdlOn() {
+  static const bool on = ccOf() >= 90;
+  return on;
+}
+// Cold first-pack PDL ordering guard (CUDA §4.5.2): any weight packer that runs on STREAM marks its stream pending;
+// the next PDL launch on that stream clears it and launches ordinarily so pre-PDL_WAIT() TMA weight loads never race the packer.
+// Tracking per-stream (main + side) prevents side-stream forks from losing or leaking pending pack ordering.
+inline LF_TLS cudaStream_t PDL_PACK_STREAM[4] = { nullptr, nullptr, nullptr, nullptr };
+inline LF_TLS bool PDL_PACK_PENDING[4] = { false, false, false, false };
+inline void pdlClearPack() { for (int i = 0; i < 4; ++i) PDL_PACK_PENDING[i] = false; }
+inline void pdlMarkPack() {
+  for (int i = 0; i < 4; ++i) {
+    if (PDL_PACK_PENDING[i] && PDL_PACK_STREAM[i] == STREAM) return;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (!PDL_PACK_PENDING[i]) { PDL_PACK_STREAM[i] = STREAM; PDL_PACK_PENDING[i] = true; return; }
+  }
+  PDL_PACK_STREAM[0] = STREAM; PDL_PACK_PENDING[0] = true;
+}
+inline bool pdlUse() {
+  if (!pdlOn()) return false;
+  for (int i = 0; i < 4; ++i) {
+    if (PDL_PACK_PENDING[i] && PDL_PACK_STREAM[i] == STREAM) {
+      PDL_PACK_PENDING[i] = false;
+      return false;
+    }
+  }
+  return true;
+}
+template <class... KA, class... A>
+inline void pdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
+  if (!pdlUse()) { k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...); return; }
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem; cfg.stream = STREAM;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at; cfg.numAttrs = 1;
+  CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
+}
+inline int trunkPdlMask() {
+  static const int m = [] {
+    if (!pdlOn()) return 0;
+    return 62;
+  }();
+  return m;
+}
+template <int BIT, class... KA, class... A>
+inline void trunkPdlLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, A&&... args) {
+  if (trunkPdlMask() & (1 << BIT)) pdlLaunch(k, grid, block, smem, std::forward<A>(args)...);
+  else k<<<grid, block, smem, STREAM>>>(std::forward<A>(args)...);
+}
+// --fp8 on an Ampere card (compute capability 8.0 to 8.8): its INT8 tensor instructions (mma.sync m16n8k32 s8, twice the f16 rate) where a
+// kernel has that form. Asked for alone: the default stays 16-bit there
+static __global__ void int8ProbeK() {}
+inline bool INT8_HELD = false;      // (a model kept in 16-bit under --fp8: the full ESMFold2, whose row-split trunk takes the shared kernels)
+inline bool int8Asked() {
+  if (INT8_HELD) return false;
+  static const bool on = [] {
+    if (!proc().fp8Asked || proc().noFp8 || proc().f32 || ccOf() < 80 || ccOf() >= 89) return false;
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, int8ProbeK));
+    return a.ptxVersion >= 80;        // (not a T4's build run on this card)
+  }();
+  return on;
+}
+// A Hopper card's triangle multiplication alone on e4m3 operands: the a and b planes written e4m3 by the f16-MMA input kernel (half
+// their bytes) and contracted by cuBLASLt's FP8 GEMM - the one FP8 form that gained on a GH200 (fp8Tensor's note: the contraction 43 ms
+// of a 1,024-residue fold ahead, flash8 and the e4m3 input and transition kernels behind). --no-fp8 turns it off as it does the rest
+// the Hopper pair kernels' floor in tokens (a pair of h90Min() x h90Min() rows): the EXACT ones - flash90, gin90, gout90, trans90,
+// lnh90, gin256 and the 256-channel transition. It was 192, measured only from above: on a GH200 the trunk at 96 / 128 / 160
+// tokens is 48.8 / 54.9 / 77.4 ms at 192 and 44.4 / 47.5 / 66.1 at 64, level at 64 itself. (tin90 / tout90 - the triangle's e4m3
+// planes, h90TriMin() - were held at 192 because the gate's glycan case read pLDDT 44.1 for 45.9 with them. That case is seed
+// noise: over six seeds 44.0-47.1 as shipped, 43.4-46.5 with them, 42.8-47.2 in the EXACT arm, means 45.4 / 45.1 / 45.1. So they
+// are at 64 too, the trunk 38.7 / 41.1 / 59.8 ms.)
+inline int h90TriMin() { static const int m = 64; return m; }
+inline int h90Min() { static const int m = 64; return m; }
+#ifndef LF_CHAI_CONF16
+#define LF_CHAI_CONF16 1
+#endif
+inline bool DENOISER16 = false;          // (Chai-1: below)
+inline bool fp8Asked90() {               // (the process's answer, which a static may keep; fp8TriHopper()'s is the phase's)
+  static const bool on = proc().fp8Asked && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1204 && hopperKernels();
+  return on;
+}
+inline bool fp8TriHopper() {
+  // (but Chai-1's confidence head: in 8-bit it read the same structures low, FoldBench's mean ranking score by 0.022 and pTM at
+  // 400 and 600 tokens 0.708 and 0.543 where FP32 has 0.749 and 0.614; in 16-bit after the same trunk 0.751 and 0.616. No other
+  // model's score moved that way)
+  return fp8Asked90() && !(LF_CHAI_CONF16 && DENOISER16 && MEM_PHASE[0] == 'c');
+}
+// ...and in the denoiser, for every model but Chai-1: with its denoiser in 8-bit, FoldBench's mean DockQ fell by 0.014
+// [-0.027, -0.002]; in 16-bit under the same 8-bit trunk it moved by -0.001 [-0.011, +0.009] (two seeds each), for 1.4-2.7%
+// of the fold's time on an H100. Set once a model, before its first fold (af3.cu, beside setAdaMode).
+inline bool fp8Denoiser() { return fp8TriHopper() && !DENOISER16; }
+// A model FoldBench has passed on an RTX PRO 6000 with the block-scaled FP8 denoiser and outer product (mx8diff12, opmfused12): OpenBind-0,
+// Boltz-2 and RosettaFold3. Set as DENOISER16 is
+inline bool MXFP8_MODEL = false;
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
+  return on;
+}
+// The pair attention's queries e4m3 out of the projection (fusedtriangle.cuh's GridQ8): compiled for sm_120 alone, so asked of a
+// build that holds sm_120's code. --define=LF_GRID_Q8=0: f16 queries
+#ifndef LF_GRID_Q8
+#define LF_GRID_Q8 1
+#endif
+#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#define LF_GRID_Q8_DEVICE 1
+#else
+#define LF_GRID_Q8_DEVICE 0
+#endif
+inline bool gridQ8Built() {
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return LF_GRID_Q8 && a.ptxVersion == 120; }();
   return on;
 }
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
@@ -1988,6 +2500,7 @@ inline const char* sharedFamily(const std::string& name, size_t bytes) {
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF == 0
   (void)name; (void)bytes; return nullptr;            // (the unshared control build)
 #endif
+  if (name == "tri.fp8ws") return nullptr;            // (asked for while its operands are live, under any port's family: private)
   for (const std::string& f : SHARED_FAMILIES)
     if (!name.compare(0, f.size(), f)) return SHARED_SLOT.count(name) || bytes >= SHARED_MIN ? f.c_str() : nullptr;
   return nullptr;
@@ -2065,7 +2578,15 @@ inline void scribbleSlots(const char* family, const std::string& name) {
   SCRIBBLE_LAST = family;
 }
 #endif
+// a prefix on every scratch name, the buffers private (no shared slot): work on a second stream beside the main one's
+// (trunk.cuh's single track, merge review R51; ESMFold2's samples walked together, ef2/src/sampler.cuh's sampleMany -
+// a slot's families take turns on ONE stream, and a buffer live on a second stream at the same time could be any of
+// them). SCRATCH_TALLY, where set, is told every buffer asked for and its bytes
+inline LF_TLS const char* SCRATCH_NS = nullptr;
+inline LF_TLS std::map<std::string, size_t>* SCRATCH_TALLY = nullptr;
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
+  if (SCRATCH_NS) return scratchNamed<T>(SCRATCH_NS + name, n, fatal);
+  if (SCRATCH_TALLY) { size_t& most = (*SCRATCH_TALLY)[name]; most = std::max(most, std::max<size_t>(n, 1) * sizeof(T)); }
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);
 #if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
@@ -2095,11 +2616,18 @@ template <class T> T* scratch(const std::string& name, size_t n, bool fatal = tr
 // its output goes to <id>.log and its exit status to <id>.done (renamed into place). Jobs run in name
 // order; one whose first line reads "quit" stops the server. `fold(input, flags)` returns the exit status.
 inline void serveJobs(const std::string& dir, const char* name,
-                      const std::function<int(const std::string&, const std::vector<std::string>&)>& fold) {
+                      const std::function<int(const std::string&, const std::vector<std::string>&)>& fold,
+                      bool made = false) {     // (made: the directory exists already - this process's own --batch queue)
   printf("%s: serving %s\n", name, dir.c_str()); fflush(stdout);
+  // (a --batch's queue is under /dev/shm, emptied when the user's last login session closes: said, where the answer's null file was a segfault)
+  auto gone = [&] { fprintf(stderr, "%s: the job queue %s was removed; the structures already written are complete\n", name, dir.c_str()); lfExit(1); };
+  bool seen = made;
   for (;;) {
     std::string id;
-    if (DIR* d = opendir(dir.c_str())) {
+    DIR* d = opendir(dir.c_str());
+    if (!d && seen && errno == ENOENT) gone();
+    if (d) {
+      seen = true;
       std::vector<std::string> jobs;
       while (dirent* e = readdir(d)) {
         std::string file = e->d_name;
@@ -2131,10 +2659,15 @@ inline void serveJobs(const std::string& dir, const char* name,
     auto noLog = [&] { fprintf(stderr, "Error: cannot write %s.log: %s\n", base.c_str(), strerror(errno)); return 1; };
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
+    auto runFold = [&]() {
+      try { return fold(input, flags); }
+      catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); return e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+    };
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       if (FILE* log = fopen((base + ".log").c_str(), "w")) {
         lfio::log = log;
-        code = fold(input, flags);
+        code = runFold();
         fclose(log); lfio::log = nullptr;
       } else code = noLog();
       CK(cudaStreamSynchronize(STREAM));    // (its own stream: a device-wide sync would wait on the other threads' folds)
@@ -2145,15 +2678,19 @@ inline void serveJobs(const std::string& dir, const char* name,
         int saved = dup(1), savedErr = dup(2);
         dup2(log, 1); dup2(log, 2); close(log);
         lfdone::log = base + ".log"; lfdone::console = savedErr;
-        code = fold(input, flags);
+        code = runFold();
         lfdone::console = -1;
         fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       }
       CK(lfDeviceSynchronize());
     }
     lfdone::path.clear();
-    FILE* df = fopen((base + ".done.tmp").c_str(), "w"); fprintf(df, "%d\n", code); fclose(df);
-    rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
+    FILE* df = fopen((base + ".done.tmp").c_str(), "w");
+    if (!df) gone();
+    fprintf(df, "%d\n", code); closeOut(df, base + ".done");      // (unwritten, the server ends: its clients see it gone)
+    if (rename((base + ".done.tmp").c_str(), (base + ".done").c_str()) != 0) {
+      fprintf(stderr, "Error: cannot write %s.done: %s\n", base.c_str(), strerror(errno)); lfExit(1);
+    }
   }
 }
 // --mem: device memory in use at a phase boundary, and the largest scratch buffers
@@ -2226,6 +2763,55 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
+// a test build (build.sh --define=LF_E8_SAT=1) counts the e4m3 bytes at the format's ceiling (+-448: 0x7E / 0xFE) of each
+// site that calls e8Sat, on the device, and prints them at the end of a fold; the shipped binary has neither
+#ifndef LF_E8_SAT
+#define LF_E8_SAT 0
+#endif
+__global__ void e8SatK(const uint8_t* __restrict__ p, size_t n, unsigned long long* __restrict__ out, size_t plane, size_t rowLen, size_t liveRows) {
+  unsigned long long c = 0, t = 0;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    if (plane && (i % plane) / rowLen >= liveRows) continue;
+    ++t; c += ((p[i] & 0x7Fu) == 0x7Eu);
+  }
+  if (c) atomicAdd(out, c);
+  if (t) atomicAdd(out + 1, t);
+}
+inline std::map<std::string, unsigned long long*>& e8SatSites() { static std::map<std::string, unsigned long long*> m; return m; }
+inline bool e8SatOn() { return LF_E8_SAT; }
+inline void e8Sat(const char* site, const void* p, size_t n, size_t plane = 0, size_t rowLen = 1, size_t liveRows = 0) {
+  if (!e8SatOn() || !p || !n) return;
+  unsigned long long*& d = e8SatSites()[site];
+  if (!d) { CK(keptMalloc(&d, 16)); CK(cudaMemsetAsync(d, 0, 16, STREAM)); }
+  e8SatK<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, STREAM>>>(reinterpret_cast<const uint8_t*>(p), n, d, plane, rowLen, liveRows);
+}
+inline void e8SatReport() {
+  if (!e8SatOn()) return;
+  CK(cudaStreamSynchronize(STREAM));
+  for (auto& [site, d] : e8SatSites()) {
+    unsigned long long v[2] = { 0, 0 };
+    CK(cudaMemcpy(v, d, 16, cudaMemcpyDeviceToHost));
+    fprintf(stderr, "e8sat %-44s %12llu of %14llu bytes at the ceiling (%.3g ppm)%s\n", site.c_str(), v[0], v[1], v[1] ? 1e6 * (double)v[0] / (double)v[1] : 0.0,
+            v[0] ? "  <-- CLIPPED" : "");
+    CK(cudaMemsetAsync(d, 0, 16, STREAM));
+  }
+}
+// a weight packed s8 once, by name (forgotten with the derived weights)
+template <class Pack> inline const unsigned char* i8Packed(const std::string& key, size_t bytes, Pack&& pack) {
+  static LF_TLS std::map<std::string, unsigned char*> made;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, v] : made) CK(cudaFreeAsync(v, STREAM)); made.clear(); }); hooked = true; }
+  auto it = made.find(key);
+  if (it != made.end()) return it->second;
+  unsigned char* d; CK(cudaMalloc(&d, bytes));
+  pack(d);
+  return made.emplace(key, d).first->second;
+}
+// (an SM that holds `blocksAnSm` blocks of `bytes` shared memory each: an A100's 164 KB, not an sm_86 card's 100)
+inline bool smHolds(int blocksAnSm, size_t bytes) {
+  static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
+  return (size_t)perSm >= blocksAnSm * (bytes + 1024);
+}
 inline LF_TLS std::map<std::string, float*> WF;
 inline LF_TLS std::map<std::string, half*> WH;
 inline LF_TLS std::map<std::string, size_t> WLEN;
@@ -2739,6 +3325,93 @@ inline const float* Fdev(const std::string& k) {     // non-weight float inputs 
   return W(k);
 }
 
+// DEAD MODULES (Milot Mirdita's 53ceba95): a residual branch whose output projection (and the grid attention's bias) or
+// transition2 is all zero adds exactly zero, and is not run - Mol-1's 77 single-track modules and most of its
+// confidence head, the confidence heads' pair attentions and one block's triangles in Protenix-2, OpenDDE and Helico.
+// Scanned when a file reaches the device (scanZeroWeights(seg): the weights at start-up, an input's directory after
+// its load), and each answer is the segment's it was read from: a name another segment holds now (a server's next job,
+// a batch's next input) is read afresh, never answered from a model before. The skip must leave every output byte
+// as it was: zero, or so small (LF_DEAD_WEIGHT) that the update rounds away.
+// Compile-time: build.sh --define=LF_DEAD_SKIP=0 runs every module (the control build).
+#ifndef LF_DEAD_SKIP
+#define LF_DEAD_SKIP 1
+#endif
+// Weight decay leaves some at 1e-33 instead: all 48 single attentions of Mol-1's trunk and 42 of the 48 transitions after them,
+// 18 and 14 of Protenix-2's 48, 8 of OpenDDE's attentions, and most of the three confidence heads' pair attentions. A weight of
+// at most 1e-25 on activations of 1e6 over a layer's 1,536 units sums to 2e-16, under half a unit in the last place of any f32
+// residual over 3e-9: the module is computed and its output rounds away. (A residual smaller still would keep it, moved by 2e-16
+// at the most; no fold's has been, and the files are the same. The --f32 reference skips exactly zero alone, as 0 here does.)
+#ifndef LF_DEAD_WEIGHT
+#define LF_DEAD_WEIGHT 1e-25f
+#endif
+__global__ void weightNonZeroK(const float* __restrict__ w, size_t n, int* __restrict__ out, float most) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)gridDim.x * blockDim.x;
+  for (; i < n; i += stride)
+    if (!(fabsf(w[i]) <= most)) { *out = 1; return; }      // (a NaN is not zero)
+}
+inline LF_TLS std::map<std::string, int> ZERO_WEIGHTS;     // a weight found all zero, and the segment it was read from
+inline bool isZeroWeight(const std::string& name) {
+  auto z = ZERO_WEIGHTS.find(name);
+  if (z == ZERO_WEIGHTS.end()) return false;
+  auto e = M.index.find(name);
+  return e != M.index.end() && e->second.seg == z->second;
+}
+inline void scanZeroWeights(int seg) {
+#if LF_DEAD_SKIP
+  for (auto it = ZERO_WEIGHTS.begin(); it != ZERO_WEIGHTS.end();) {     // (an unloaded segment's answers)
+    auto e = M.index.find(it->first);
+    if (e == M.index.end() || e->second.seg != it->second) it = ZERO_WEIGHTS.erase(it); else ++it;
+  }
+  auto endsWith = [](const std::string& s, const char* suf) {
+    size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+  };
+  std::vector<std::string> cand;
+  for (const auto& [name, e] : M.index) {
+    if (e.seg != seg || e.kind != 't' || e.devOffset == Model::DROPPED || e.length == 0) continue;
+    if (endsWith(name, ".outputProjection") || endsWith(name, ".outputProjectionBias") || endsWith(name, ".transition2"))
+      cand.push_back(name);
+  }
+  if (cand.empty()) return;
+  int* dFlags = nullptr;
+  CK(keptMalloc(&dFlags, cand.size() * sizeof(int)));
+  CK(cudaMemsetAsync(dFlags, 0, cand.size() * sizeof(int), STREAM));
+  for (size_t idx = 0; idx < cand.size(); ++idx) {
+    size_t n = M.at(cand[idx]).length;
+    unsigned grid = (unsigned)std::min<size_t>((n + 255) / 256, 256);
+    weightNonZeroK<<<grid, 256, 0, STREAM>>>(M.dev(cand[idx]), n, dFlags + idx, proc().f32 ? 0.f : (float)LF_DEAD_WEIGHT);
+  }
+  std::vector<int> hFlags(cand.size(), 0);
+  CK(cudaMemcpyAsync(hFlags.data(), dFlags, cand.size() * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+  CK(cudaFree(dFlags));
+  size_t found = 0;
+  for (size_t idx = 0; idx < cand.size(); ++idx)
+    if (!hFlags[idx]) { ZERO_WEIGHTS[cand[idx]] = seg; ++found; }
+#ifdef LF_DEAD_SKIP_LOG
+  fprintf(stderr, "dead-module scan: segment %d, %zu of %zu output weights all zero\n", seg, found, cand.size());
+  for (size_t idx = 0; idx < cand.size(); ++idx) if (!hFlags[idx]) fprintf(stderr, "  zero: %s\n", cand[idx].c_str());
+#endif
+  (void)found;
+#else
+  (void)seg;
+#endif
+}
+inline bool isDeadTriangle(const std::string& pre) {
+  return isZeroWeight(pre + ".outputProjection");
+}
+inline bool isDeadGridAttention(const std::string& pre) {
+  if (!isZeroWeight(pre + ".outputProjection")) return false;
+  return !hasW(pre + ".outputProjectionBias") || isZeroWeight(pre + ".outputProjectionBias");
+}
+inline bool isDeadTransition(const std::string& pre) {
+  return isZeroWeight(pre + ".transition2");
+}
+inline bool isDeadSingleAttention(const std::string& B) {
+  return isZeroWeight(B + ".singleAttention.outputProjection");
+}
+
 // ---------------------------------------------------------------- precision
 // The activations' storage type is T throughout a stage: float for the precise path that
 // is checked against AF3, half for the fast one. Residual streams stay f32 either way.
@@ -2777,6 +3450,120 @@ __device__ __forceinline__ float sigmH(float x) {
 // The fast path's remaining f32 GEMMs (the conditioning, the atom blocks' aggregation and
 // broadcast projections, ...) on the tensor cores in TF32 - a 10-bit mantissa, as f16 has
 inline LF_TLS bool F32_TF32 = false;
+// C (m x n) = alpha A B, or A B^T (tb), all f16 and column-major with f32 sums, on a cuBLASLt plan picked by its tile, on
+// Blackwell's RTX cards. cuBLAS's own pick there (tile 15) is the slower one: on an RTX PRO 4000, tile 20, or 24 or 23 where 20
+// is not offered, takes 10-34% less at the denoiser's shapes from 1,000 rows (384 -> 768 to 768 -> 3,072), and tile 24
+// 29-36% less at the outer product's (level at worst). One split-K either way, so the same bytes. By a rule and never timed, as
+// fp8GemmTN's; no workspace, so a graph captures it as it is. first: the tile tried first. false: another card, or no such
+// offer - the caller's cuBLAS then. Off: --define=LF_F16_LT=0
+#ifndef LF_F16_LT
+#define LF_F16_LT 1
+#endif
+#ifndef LF_F16_LT_SM89
+#define LF_F16_LT_SM89 0
+#endif
+inline int gemm16Sms() { static const int s = [] { int d = 0, m = 0; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, d)); return m; }(); return s; }
+// A small card's tiles for an m x n product, the cheapest first: the waves of blocks each fills on its SMs, times a wave's cost against
+// tile 20's (128 x 128) - 23 and 24 (128 x 256, 256 x 128) 1.8, 18 (128 x 64) 0.64. On an RTX PRO 4000 (70 SMs) it names the fastest
+// offer, or one within 3% of it, at 768 and 3,072 out and 208 to 7,008 rows
+#ifndef LF_F16_TILES
+#define LF_F16_TILES 1       // 0: gemm16First's 24 or 20 alone, from 1,000 rows
+#endif
+inline void gemm16Order(int m, int n, int (&want)[4]) {
+  const auto cost = [&](int t) {
+    const int tm = t == 24 ? 256 : 128, tn = t == 23 ? 256 : t == 18 ? 64 : 128, sms = gemm16Sms();
+    const long long b = (long long)((m + tm - 1) / tm) * ((n + tn - 1) / tn);
+    return (b + sms - 1) / sms * (t == 20 ? 100 : t == 18 ? 64 : 180);
+  };
+  int o[4] = {20, 24, 23, 18};
+  std::stable_sort(o, o + 4, [&](int a, int b) { return cost(a) < cost(b); });
+  std::copy(o, o + 4, want);
+}
+inline bool gemm16Lt(bool tb, int m, int n, int k, float alpha, const half* A, int lda, const half* B, int ldb, half* Cm, int ldc,
+                     int first) {
+  if (!LF_F16_LT || !(ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128))) return false;
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; uint32_t al[4]; bool ok; };
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<bool, int, int, int, int, int, int, int>, Plan> plans;
+  const auto key = std::make_tuple(tb, m, n, k, lda, ldb, ldc, first);
+  auto it = plans.find(key);
+  if (ccOf() == 89 && it == plans.end() && capturingNow()) return false;      // (no new handle or plan inside a capture)
+  if (!lt) CB(cublasLtCreate(&lt));
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB)));
+    CB(cublasLtMatrixLayoutCreate(&pl.a, CUDA_R_16F, m, k, lda));
+    CB(cublasLtMatrixLayoutCreate(&pl.b, CUDA_R_16F, tb ? n : k, tb ? k : n, ldb));
+    CB(cublasLtMatrixLayoutCreate(&pl.c, CUDA_R_16F, m, n, ldc));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    cublasLtMatmulHeuristicResult_t res[16]; int got = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.a, pl.b, pl.c, pl.c, pref, 16, res, &got) != CUBLAS_STATUS_SUCCESS) got = 0;
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    int wants[4] = {first, 20, 24, 23};
+    if (!first) gemm16Order(m, n, wants);
+    for (int want : wants)
+      for (int i = 0; i < got && !pl.ok; ++i) {
+        int tile = 0, splitk = 0; size_t sz;
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && splitk == 1 && tile == want) { pl.algo = res[i].algo; pl.ok = true; }
+      }
+    if (pl.ok) {
+      const cublasLtMatmulAlgoCapAttributes_t cap[4] = { CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
+                                                         CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES };
+      size_t sz;
+      for (int i = 0; i < 4; ++i) CB(cublasLtMatmulAlgoCapGetAttribute(&pl.algo, cap[i], &pl.al[i], sizeof(uint32_t), &sz));
+    } else {                 // (nothing offered: the entry alone is kept, one a shape)
+      CB(cublasLtMatrixLayoutDestroy(pl.a)); CB(cublasLtMatrixLayoutDestroy(pl.b)); CB(cublasLtMatrixLayoutDestroy(pl.c));
+      CB(cublasLtMatmulDescDestroy(pl.op)); pl = Plan{};
+    }
+    it = plans.emplace(key, pl).first;
+  }
+  const Plan& pl = it->second;
+  if (!pl.ok) return false;
+  // (a plan is one shape's and its pointers move: the outer product's second chunk of rows starts 64 bytes off a 256-byte line, KITE)
+  const auto off = [](const void* p, uint32_t a) { return a > 1 && (uintptr_t)p % a != 0; };
+  if (off(A, pl.al[0]) || off(B, pl.al[1]) || off(Cm, pl.al[2]) || off(Cm, pl.al[3])) return false;
+  const float zero = 0.f;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.a, B, pl.b, &zero, Cm, pl.c, Cm, pl.c, &pl.algo, nullptr, 0, STREAM));
+  return true;
+}
+// the projections that take a tile of cuBLASLt's. A small card (an RTX PRO 4000): every wide one from 1,000 rows. On an RTX PRO 6000 cuBLAS
+// picks tile 23 or 24 by itself for most of those, and 20 is 2-12% behind it (OpenDDE's trunk +1.0%, its diffusion +4.0%): left are
+// 768 -> 3,072 and 4,608 to 4,000 rows (-8 to -20%) and 384 -> 1,536 at 1,000 to 1,400 (-4 to -25%); every shape of five models timed
+// ...and the atom transformer's (gemm16Atom), at 8,000 rows and more: tile 23 (or 20 where 23 is not offered) against cuBLAS's 15, on
+// an RTX PRO 4000 at 8,000 to 60,000 rows: up to 19% less for 128 -> 512, 23% for 256 -> 128, 43% for 128 -> 128. To 128 columns it
+// loses where a second wave of 128-row blocks is under 1/7 full or a third under 3/5 (up to +20% at 9,600 to 10,112 rows, +25% from
+// 18,048 to about 23,300, on 70 SMs): those rows stay with cuBLAS
+inline bool gemm16Atom(size_t rows, int in, int out) {
+  if (rows < 8000 || rows > INT_MAX || gemm16Sms() >= 150) return false;
+  if (in == 128 && out == 512) return true;
+  if ((in != 128 && in != 256) || out != 128) return false;
+  const size_t blocks = (rows + 127) / 128, sms = gemm16Sms(), last = blocks % sms;
+  return blocks < sms || blocks > 3 * sms || last == 0 || (blocks < 2 * sms ? 7 * last >= sms : 5 * last > 3 * sms);
+}
+inline bool gemm16LtLinear(size_t rows, int in, int out) {
+  if (gemm16Atom(rows, in, out)) return true;
+  const bool big = gemm16Sms() >= 150;
+  // (one sample's rows, 200 to 999, a small card: 768 -> 3,072 takes 5 to 31% less, 384 -> 1,536 5 to 39%, 768 -> 768 7 to 25% from 400;
+  // 1,536 in keeps cuBLAS's pick, which splits k at some of these and so has other last digits)
+  if (LF_F16_TILES && !big && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
+  if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
+  return !big || (in == 768 && out >= 3072 && rows <= 4500) || (in == 384 && out == 1536 && rows <= 2000);
+}
+// The tile linear() tries first: 24 (256 x 128) or 20 (128 x 128), by the waves each fills on this card. A wave of 24 takes about
+// 1.8 of 20's, so a part-filled last wave decides. On an RTX PRO 4000 (70 SMs), 2,304 and 3,072 columns, 1,000 to 6,000 rows: 24
+// takes up to 15% less where the rule picks it. It holds on an RTX PRO 6000 (188) for the seven
+// shapes timed that gemm16LtLinear lets through: 24 at 3,904 rows, 20 at 2,000 and 4,000
+inline int gemm16First(int m, int n) {
+  const int sms = gemm16Sms();
+  const auto waves = [&](int tm) { const long long b = (long long)((m + tm - 1) / tm) * ((n + 127) / 128); return (b + sms - 1) / sms; };
+  return 9 * waves(256) <= 5 * waves(128) ? 24 : 20;
+}
 // Row-major Y[rows x out] = X[rows x in] W + beta Y, W (in,out) or (out,in) if transposed.
 // X and W in T (W's f16 copy for half); Y in TY; f32 accumulation always.
 template <class T, class TY>
@@ -2790,6 +3577,10 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   if (lenW(w) != (size_t)in * out) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
+  if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
+    if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && gemm16LtLinear(rows, in, out) &&
+        gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
+                 gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) ? 0 : gemm16First(out, (int)rows))) return;
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,
@@ -2804,10 +3595,13 @@ void linearStrided(const T* X, size_t ldx, size_t sx, TY* Y, size_t ldy, size_t 
                    int out, const std::string& w, float beta = 0.f) {
   static_assert(!std::is_same_v<T, float>, "the f16 path's");
   const float one = 1.f;
+  const void* Wp;
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) Wp = Wbf(w);
+  else Wp = Wh(w);
   if (lenW(w) != (size_t)in * out) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
-  CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, Wh(w), cudaType<T>(), out, 0,
+  CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, Wp, cudaType<T>(), out, 0,
                                 X, cudaType<T>(), (long long)ldx, (long long)sx, &beta, Y, cudaType<TY>(), (long long)ldy,
                                 (long long)sy, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
@@ -2862,9 +3656,16 @@ inline void bestRotation(const std::vector<double>& moving, const std::vector<do
 // intermediate result is a picture, and the fold never waits for one.
 struct AsyncTap {
   struct Slot { char* dev = nullptr; char* host = nullptr; size_t cap = 0; cudaEvent_t ready{}, copied{}; bool busy = false; };
-  struct Job { int slot; std::vector<size_t> offsets; std::function<void(const char*, const std::vector<size_t>&)> done; FILE* log = nullptr; };
+  struct Job {
+    int slot;
+    std::vector<size_t> offsets;
+    std::function<void(const char*, const std::vector<size_t>&)> done;
+    FILE* log = nullptr;
+    bool failThrows = false;
+  };
   std::vector<Slot> slots; cudaStream_t copy = nullptr;
   std::mutex mu; std::condition_variable cv; std::deque<Job> queue; bool stopping = false; int pending = 0;
+  std::exception_ptr error;
   std::thread writer; int dropped = 0;
   // at least `count` slots of at least `bytes` each (allocating, so: before a fold)
   void reserve(int count, size_t bytes) {
@@ -2886,6 +3687,18 @@ struct AsyncTap {
   }
   bool offer(const std::vector<std::pair<const void*, size_t>>& parts,
              std::function<void(const char*, const std::vector<size_t>&)> done) {
+    {
+      std::exception_ptr err;
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        if (error) {
+          cv.wait(lock, [this] { return pending == 0; });
+          err = error;
+          error = nullptr;
+        }
+      }
+      if (err) std::rethrow_exception(err);
+    }
     size_t total = 0; std::vector<size_t> offsets;
     for (auto& p : parts) { offsets.push_back(total); total += (p.second + 255) / 256 * 256; }
     int k = -1;
@@ -2899,7 +3712,8 @@ struct AsyncTap {
     CK(cudaStreamWaitEvent(copy, sl.ready, 0));
     CK(cudaMemcpyAsync(sl.host, sl.dev, total, cudaMemcpyDeviceToHost, copy));
     CK(cudaEventRecord(sl.copied, copy));
-    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log}); }   // (the offering thread's log)
+    const bool failThrows = lfdone::failThrows || !lfdone::path.empty();
+    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log, failThrows}); }   // (the offering thread's log)
     cv.notify_one();
     return true;
   }
@@ -2917,20 +3731,44 @@ struct AsyncTap {
   }
   // every offered job handed over (the end of a fold, before its outputs are declared written)
   void drain() {
-    std::unique_lock<std::mutex> lock(mu);
-    cv.wait(lock, [this] { return pending == 0; });
+    std::exception_ptr err;
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [this] { return pending == 0; });
+      err = error;
+      error = nullptr;
+    }
+    if (err) std::rethrow_exception(err);
   }
   void loop() {
     for (;;) {
       Job job;
+      bool skip = false;
       { std::unique_lock<std::mutex> lock(mu); cv.wait(lock, [this] { return stopping || !queue.empty(); });
-        if (queue.empty()) return; job = std::move(queue.front()); queue.pop_front(); }
+        if (queue.empty()) return;
+        job = std::move(queue.front()); queue.pop_front();
+        skip = (error != nullptr); }
       Slot& sl = slots[job.slot];
-      CK(cudaEventSynchronize(sl.copied));                // (this thread waits; the fold does not)
-      lfio::log = job.log;                                 // (its lines in the job's log: --multi's threads each have one)
-      job.done(sl.host, job.offsets);
-      lfio::log = nullptr;
-      { std::lock_guard<std::mutex> lock(mu); sl.busy = false; --pending; }
+      std::exception_ptr caught;
+      if (!skip) {
+        cudaError_t se = cudaEventSynchronize(sl.copied);     // (this thread waits; the fold does not)
+        if (se != cudaSuccess) {
+          caught = std::make_exception_ptr(JobFailure(std::string("AsyncTap CUDA error: ") + cudaGetErrorString(se)));
+        } else {
+          lfio::log = job.log;                                // (its lines in the job's log: --multi's threads each have one)
+          lfdone::failThrows = job.failThrows;
+          try {
+            job.done(sl.host, job.offsets);
+          } catch (...) {
+            caught = std::current_exception();
+          }
+          lfio::log = nullptr;
+          lfdone::failThrows = false;
+        }
+      }
+      { std::lock_guard<std::mutex> lock(mu);
+        if (caught && !error) error = caught;
+        sl.busy = false; --pending; }
       cv.notify_all();
     }
   }
@@ -2965,21 +3803,12 @@ inline bool writeWhole(const std::string& path, const void* data, size_t bytes) 
   if (!ok) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(why)); if (f) unlink(tmp.c_str()); }
   return ok;
 }
-// a square matrix as the confidence files write it - rows "[a, b, ...]" joined by ",\n  ", two decimals - into j
-// (std::to_chars's fixed precision rounds as "%.2f" does; a fprintf a number was 27 ms of a 261 x 261 matrix)
-inline void appendMatrix2(std::string& j, const float* m, int L) {
-  j.reserve(j.size() + (size_t)L * L * 7 + 16);
-  j += "[";
-  for (int i = 0; i < L; ++i) {
-    j += i ? ",\n  [" : "[";
-    for (int c = 0; c < L; ++c) {
-      if (c) j += ", ";
-      char b[64]; auto r = std::to_chars(b, b + sizeof b, m[(size_t)i * L + c], std::chars_format::fixed, 2); j.append(b, r.ptr);
-    }
-    j += "]";
-  }
-  j += "]";
+// a square matrix as the confidence files write it - rows "[a, b, ...]" joined by ",\n  ", two decimals (matrixjson.cuh: "%.2f"'s
+// bytes) - in pieces to be written in order: from 128 a side the rows are formatted on up to eight threads, each its own piece
+inline std::vector<std::string> matrixText2(const float* m, int L) {
+  return matrixjson::renderParts(m, L, L >= 128 ? (int)std::min<unsigned>(8, std::max<unsigned>(1, std::thread::hardware_concurrency())) : 1);
 }
+inline void appendMatrix2(std::string& j, const float* m, int L) { for (const auto& piece : matrixText2(m, L)) j += piece; }
 inline std::vector<float> download(const float* d, size_t n) {
   std::vector<float> h(n);
   CK(cudaStreamSynchronize(STREAM));

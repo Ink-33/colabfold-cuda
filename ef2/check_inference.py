@@ -36,10 +36,11 @@ def arrays(work, gpus):
     run(work, *args, *EXPORT, "--lm-mask-rate=0", "--lm-dropout=0", *frames, "--out=export.cif")
     for suffix in (".cif", "_confidences.json", "_summary_confidences.json"):
         assert (work / ("plain/export" + suffix)).read_bytes() == (work / ("export" + suffix)).read_bytes(), suffix
-    run(work, *args, "--distogram-logits", "--lm-dropout=0.3", "--out=drop.cif")
-    assert not np.array_equal(np.load(work / "drop_distogram_logits.npy"),
-                              np.load(work / "export_distogram_logits.npy"))
     n = len(SEQ)
+    run(work, *args, "--distogram-logits", "--lm-dropout=0.3", "--out=drop.cif")
+    drop = np.load(work / "drop_distogram_logits.npy")
+    assert drop.shape == (n, n, 128) and drop.dtype == np.float32 and np.isfinite(drop).all(), "drop_distogram_logits"
+    assert not np.array_equal(drop, np.load(work / "export_distogram_logits.npy"))
     conf = json.loads((work / "plain/export_confidences.json").read_text())
     summary = json.loads((work / "plain/export_summary_confidences.json").read_text())
 
@@ -75,30 +76,39 @@ def resident(work, model="ef2-fast-600m", inputs=(INPUT,), controls=()):
     server = [BIN, "-", f"--weights={trunk}", f"--esmc-weights={tower}", "--warm=96,800"]
     features, _ = split(inputs)
     feat = [str(ROOT / "cpp/featurise/ef2-featurise"), "{dir}", f"--weights={trunk}", *features]
-    cases = []
-    for name, extra in [("base", []), ("masked", ["--lm-mask-rate=0.5", *controls, *EXPORT])]:
-        out = work / (name + ".pdb")
-        run(work, f"--model={model}", *inputs, *FLAGS, *extra, f"--out={out}")
-        cases.append((name, feat, FLAGS + extra, str(out)))
-    assert (work / "base.pdb").read_bytes() != (work / "masked.pdb").read_bytes()
-    problems = served("ef2", server, cases, str(work))
-    assert not problems, problems
-    files = work / "served-ef2"
-    assert not list(files.glob("base-*.npy"))
-    assert len(list(files.glob("masked-1_*.npy"))) == 6
-    for path in files.glob("masked-1_*.npy"):
-        np.testing.assert_array_equal(np.load(path), np.load(work / path.name.replace("masked-1_", "masked_")))
+    with TemporaryDirectory(dir=work) as sub:
+        run_dir = Path(sub)
+        cases = []
+        for name, extra in [("base", []), ("masked", ["--lm-mask-rate=0.5", *controls, *EXPORT])]:
+            out = run_dir / (name + ".pdb")
+            run(run_dir, f"--model={model}", *inputs, *FLAGS, *extra, f"--out={out}")
+            cases.append((name, feat, FLAGS + extra, str(out)))
+        assert (run_dir / "base.pdb").read_bytes() != (run_dir / "masked.pdb").read_bytes()
+        problems = served("ef2", server, cases, str(run_dir))
+        assert not problems, problems
+        files = run_dir / "served-ef2"
+        assert not list(files.glob("base-*.npy"))
+        assert len(list(files.glob("masked-1_*.npy"))) == 6
+        for path in files.glob("masked-1_*.npy"):
+            warm = np.load(path)
+            cold = np.load(run_dir / path.name.replace("masked-1_", "masked_"))
+            assert np.isfinite(warm).all() and np.isfinite(cold).all(), path.name
+            np.testing.assert_array_equal(warm, cold)
 
 
 def batch(work):
     (work / "jobs").write_text(f"first.pdb {INPUT}\nsecond.pdb --sequence={SEQ}\n")
     run(work, "--batch=jobs", *FLAGS, "--confidence-arrays")
     for stem, chains in [("first", 2), ("second", 1)]:
-        assert np.load(work / f"{stem}_pair_chains_iptm.npy").shape == (chains, chains)
+        pairs = np.load(work / f"{stem}_pair_chains_iptm.npy")
+        assert pairs.shape == (chains, chains) and pairs.dtype == np.float32 and np.isfinite(pairs).all(), stem
         assert not (work / f"{stem}_distogram_logits.npy").exists()
-    assert np.load(work / "second_iptm.npy") == 0
+    second_iptm = np.load(work / "second_iptm.npy")
+    second_ptm = np.load(work / "second_ptm.npy")
+    assert second_iptm.dtype == np.float32 and np.isfinite(second_iptm).all() and second_iptm == 0
+    assert second_ptm.dtype == np.float32 and np.isfinite(second_ptm).all()
     np.testing.assert_allclose(np.load(work / "second_pair_chains_iptm.npy")[0, 0],
-                               np.load(work / "second_ptm.npy"), atol=1e-6)
+                               second_ptm, atol=1e-6, equal_nan=False)
 
 
 def full(work, gpus):
@@ -126,12 +136,14 @@ def full(work, gpus):
     chains = f"{seq[:137]}:{seq[137:400]}:{seq[400:]}"
     run(work, "--model=ef2", f"--sequence={chains}", *FLAGS, *EXPORT, f"--gpus={gpus}", "--out=large.pdb")
     logits = np.load(work / "large_distogram_logits.npy", mmap_mode="r")
-    assert logits.shape == (len(seq), len(seq), 64)
+    assert logits.shape == (len(seq), len(seq), 64) and logits.dtype == np.float32
     contacts = np.asarray(json.loads((work / "large_confidences.json").read_text())["contact_probs"])
     for i in range(0, len(seq), 32):
         block = logits[i:i + 32]
+        assert np.isfinite(block).all(), f"non-finite large_distogram_logits at row {i}"
         mass = np.exp(block - block.max(axis=-1, keepdims=True))
-        np.testing.assert_allclose(mass[:, :, :19].sum(axis=-1) / mass.sum(axis=-1), contacts[i:i + 32], atol=0.0051)
+        np.testing.assert_allclose(mass[:, :, :19].sum(axis=-1) / mass.sum(axis=-1), contacts[i:i + 32],
+                                   atol=0.0051, equal_nan=False)
     pairs = np.load(work / "large_pair_chains_iptm.npy")
     assert pairs.shape == (3, 3) and np.all((pairs > 0) & (pairs <= 1))
     resident(work, "ef2", inputs, ["--lm-dropout=0.2", "--msa-max-depth=2", "--msa-column-mask-rate=0.3"])

@@ -5,7 +5,6 @@
 
 namespace f8t {
 using F8 = __nv_fp8_e4m3;
-constexpr float XN_SCALE = 16.f;      // (= fp8tri.cu's)
 // the e4m3 tiles of a triangle's weights (tileTriIn's f16 tiles at 16 columns, [tile][k][16], built into scratch as
 // triIn256Form builds them): [tile][16 n][C k] at a power-of-two scale that fills e4m3's range (448 / max|w| rounded
 // down), inv its inverse; once a weight, forgotten with the derived weights
@@ -48,7 +47,8 @@ inline bool triIn(const std::string& Tn, const float* pair, const float* mask, c
   if (!applies(C)) return false;
   const W& w = tiles8(Tn, C);
   Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
-  launchTriIn8_256(form(), PAIR16, pair, mask, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, a, b, t2, n, np, cs, r, STREAM);
+  const bool hacc = LF_EF2_TRIIN8_H16 && ccOf() == 120 && lfmath::allowApprox();
+  launchTriIn8_256(form(), PAIR16, hacc, pair, mask, lnScale, lnOffset, w.wt, w.inv, a, b, t2, n, np, cs, r, STREAM);
   return true;
 }
 }  // namespace f8t

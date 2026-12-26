@@ -23,7 +23,9 @@
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
+from decimal import Decimal
 import json
+import math
 import os
 import re
 import subprocess
@@ -208,6 +210,7 @@ def multi_arm():
                 proc.wait(60)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
         log.close()
     # a lane that cannot start (its foldMain returns 1: an unknown flag) ends the whole process, nonzero
     os.makedirs(os.path.join(root, "dead-0")); os.makedirs(os.path.join(root, "dead-1"))
@@ -241,9 +244,11 @@ def run_fold(name, inputs, ref):
         return {"error": f"invalid pTM {m.group(2)}"}
     s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
                        capture_output=True, text=True)
-    r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
+    stext = (s.stdout + s.stderr).strip()
+    r = re.search(r"CA RMSD ([\d.]+) A", s.stdout) if s.returncode == 0 else None
     if not r:
-        return {"error": "unscored: " + (s.stdout + s.stderr).strip().splitlines()[-1]}
+        msg = stext.splitlines()[-1] if stext else f"exit {s.returncode}"
+        return {"error": "unscored: " + msg}
     timing = re.search(r"passes, ([\d.]+) ms", text)
     return {"rmsd": float(r.group(1)), "plddt": float(m.group(1)), "ptm": m.group(2),
             "ms": float(timing.group(1)) if timing else None}
@@ -272,14 +277,37 @@ def run_oracle(data, passes, weights, fast, per_pass=False):
         # oracle.py --passes exports a pair and coordinates at every pass, without block-0 taps.
         rms = r"(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)"
         rows = re.findall(rf"^pass (\d+):\s+pair\s+relRMS {rms}\s+atom37 positions\s+relRMS {rms}$", text, re.M)
-        if [int(i) for i, _, _ in rows] != list(range(passes)):
+        # Count headers independently so a malformed or non-finite duplicate cannot disappear.
+        headers = re.findall(r"^pass \d+:", text, re.M)
+        if len(headers) != len(rows) or [int(i) for i, _, _ in rows] != list(range(passes)):
             return None, f"expected pair and atom37 errors for all {passes} passes"
         atoms = max(float(a) for _, _, a in rows)
         pair = max(float(v) for _, v, _ in rows)
+        if not (math.isfinite(atoms) and math.isfinite(pair)):
+            return None, "non-finite per-pass relRMS"
         return (atoms, pair, None), None
-    worst = [float(v) for v in re.findall(r"atom37 positions\s+relRMS ([\d.e+-]+)", text)]
-    pair = [float(v) for v in re.findall(r"evoformer pair\s+relRMS ([\d.e+-]+)", text)]
-    block0 = [float(v) for v in re.findall(r"evoformer block 0 pair\s+relRMS ([\d.e+-]+)", text)]
+
+    def parse_metric(pattern, label):
+        vals = []
+        for raw in re.findall(pattern, text):
+            try:
+                val = float(raw)
+            except ValueError:
+                return None, f"{label}: invalid relRMS {raw}"
+            if not math.isfinite(val) or val < 0:
+                return None, f"{label}: invalid relRMS {raw}"
+            vals.append(val)
+        return vals, None
+
+    worst, err = parse_metric(r"atom37 positions\s+relRMS (\S+)", "atom37 positions")
+    if err:
+        return None, err
+    pair, err = parse_metric(r"evoformer pair\s+relRMS (\S+)", "evoformer pair")
+    if err:
+        return None, err
+    block0, err = parse_metric(r"evoformer block 0 pair\s+relRMS (\S+)", "evoformer block 0 pair")
+    if err:
+        return None, err
     if p.returncode or not worst or not pair or not block0:
         return None, text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"
     return (max(worst), max(pair), max(block0)), None
@@ -313,16 +341,20 @@ def main():
             if "error" in got:
                 verdict, failed = "FAILED: " + got["error"], failed + 1
             elif want and not write:
-                ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT and got["rmsd"] is not None \
-                    and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, (0.1 if METAL and want["plddt"] < 50 else TOL_RMSD_REL) * want["rmsd"])
+                rel = Decimal("0.1") if METAL and want["plddt"] < 50 else Decimal(str(TOL_RMSD_REL))
+                rmsd_tol = max(TOL_RMSD, float(rel * Decimal(str(want["rmsd"]))))
+                ok = (round(abs(got["plddt"] - want["plddt"]), 2) <= TOL_PLDDT
+                      and got["rmsd"] is not None
+                      and round(abs(got["rmsd"] - want["rmsd"]), 3) <= rmsd_tol)
                 # Compare the absolute pTM change at the four decimals printed by the binary.
                 ok = ok and round(abs(float(got["ptm"]) - float(want["ptm"])), 4) <= TOL_PTM
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
             if write and "error" not in got:
                 base[name] = {k: got[k] for k in ("rmsd", "plddt", "ptm")}
+            ms = f"{got['ms']:7.1f} ms" if got.get("ms") is not None else "      - ms"
             body = "" if "error" in got else \
-                f"RMSD {got['rmsd']:.3f} A  pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {got['ms']:7.1f} ms  "
+                f"RMSD {got['rmsd']:.3f} A  pLDDT {got['plddt']:6.2f}  pTM {got['ptm']:>6s}  {ms}  "
             print(f"{name:24s} {body}{verdict}", flush=True)
     if not only or "oracles" in only:
         cases = oracle_cases()
@@ -361,8 +393,11 @@ def main():
             print(f"{'multi':24s} FAILED: {p}", flush=True)
         print(f"{'multi':24s} " + ("ok" if not problems else f"{len(problems)} problem(s)"), flush=True)
         failed += len(problems)
-    if write:
-        json.dump(base, open(BASELINE, "w"), indent=1, sort_keys=True)
+    if write and not failed:
+        tmp = BASELINE + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(base, f, indent=1, sort_keys=True, allow_nan=False)
+        os.replace(tmp, BASELINE)
         print(f"wrote {BASELINE}")
     if failed:
         print(f"{failed} case(s) failed")

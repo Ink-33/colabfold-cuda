@@ -148,6 +148,7 @@ Advanced options:
 
 | flag | |
 |---|---|
+| `--fp8` | on a Hopper card (H100, H200), which runs 16-bit unless asked: 8-bit operands in the outer product, the triangle's products and attention and the MSA's projections, their sums in 16 or 32 bits. An approximation, faster from about 400 residues. Cards of compute capability 8.9 and from 10.0 on take their own FP8 forms without it; an A100 has none |
 | `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
 | `--profile` | prints the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's `extras/CUPTI/lib64`) |

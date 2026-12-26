@@ -106,11 +106,26 @@ __global__ void gatherK(const float* x, float* y, const int* index, size_t rows,
   int src = index[t / C];
   y[t] = src >= 0 ? x[(size_t)src * C + t % C] : 0.f;
 }
-__global__ void scatterAccK(float* g, const float* d, const int* index, size_t rows, int C) {
+// the rows of d summed into the rows of g they came from, the same bits from run to run: 64-bit integers at 2^-40 of the largest
+// |d| (float atomicAdd rounds in the order the threads arrive, and one seed's edm_fkc samples were not the same twice)
+__global__ void absMaxK(const float* d, size_t n, unsigned* top) {
+  unsigned m = 0;
+  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < n; t += (size_t)gridDim.x * blockDim.x) m = max(m, (unsigned)__float_as_int(d[t]) & 0x7FFFFFFFu);
+  atomicMax(top, m);
+}
+__device__ __forceinline__ int fixedShift(unsigned top) { return 40 - ((int)(top >> 23) - 127); }     // (a subnormal top: the smallest exponent)
+__global__ void scatterFixedK(float* g, long long* sum, const float* d, const int* index, size_t rows, int C, const unsigned* top) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   int src = index[t / C];
-  if (src >= 0) atomicAdd(g + (size_t)src * C + t % C, d[t]);
+  if (src < 0) return;
+  const size_t at = (size_t)src * C + t % C;
+  if (isfinite(d[t])) atomicAdd((unsigned long long*)sum + at, (unsigned long long)llrint(ldexp((double)d[t], fixedShift(min(*top, 0x7F7FFFFFu)))));      // (two's complement: the signed sum)
+  else atomicAdd(g + at, d[t]);              // (an Inf or a NaN reaches its row as it is)
+}
+__global__ void accFixedK(float* g, const long long* sum, size_t n, const unsigned* top) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n && sum[t]) g[t] += (float)ldexp((double)sum[t], -fixedShift(min(*top, 0x7F7FFFFFu)));
 }
 __global__ void copyColsK(const float* x, int ldx, int from, float* y, int ldy, int to, size_t rows, int w) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -126,7 +141,7 @@ __global__ void dotK(const float* a, const float* b, size_t n, double* out) {
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < n; t += (size_t)gridDim.x * blockDim.x) acc += (double)a[t] * b[t];
   s[threadIdx.x] = acc; __syncthreads();
   for (int o = 128; o; o >>= 1) { if (threadIdx.x < o) s[threadIdx.x] += s[threadIdx.x + o]; __syncthreads(); }
-  if (threadIdx.x == 0) atomicAdd(out, s[0]);
+  if (threadIdx.x == 0) out[blockIdx.x] = s[0];      // (summed on the host in block order: the same bits from run to run)
 }
 // LayerNorm (biased variance, eps 1e-5), optional affine; the row's normalised values and 1/std kept for the backward
 __global__ void lnFwdK(const float* x, float* y, float* xhat, float* inv, size_t rows, int C, const float* w, const float* b) {
@@ -401,7 +416,16 @@ class Tape {
   Node* gather(Node* x, const int* index, size_t rows) {
     Node* y = &make(rows, x->cols, x->track);
     gatherK<<<blocks(y->n()), 256, 0, STREAM>>>(x->v, y->v, index, rows, (int)x->cols);
-    if (x->track) backs.push_back([=] { if (y->g) scatterAccK<<<blocks(y->n()), 256, 0, STREAM>>>(grad(x), y->g, index, rows, (int)x->cols); });
+    if (x->track) backs.push_back([=] {
+      if (!y->g) return;
+      float* g = grad(x);
+      unsigned* top = (unsigned*)ARENA.get(1);
+      long long* sum = (long long*)ARENA.get(2 * x->n());
+      CK(cudaMemsetAsync(top, 0, 4, STREAM)); CK(cudaMemsetAsync(sum, 0, x->n() * 8, STREAM));
+      absMaxK<<<std::min<unsigned>(blocks(y->n()), 1024), 256, 0, STREAM>>>(y->g, y->n(), top);
+      scatterFixedK<<<blocks(y->n()), 256, 0, STREAM>>>(g, sum, y->g, index, rows, (int)x->cols, top);
+      accFixedK<<<blocks(x->n()), 256, 0, STREAM>>>(g, sum, x->n(), top);
+    });
     return y;
   }
   Node* slice(Node* x, int from, int width) {
@@ -482,10 +506,12 @@ class Tape {
     return y;
   }
   double dot(const float* a, const float* b, size_t n) {
-    double* d = (double*)ARENA.get(2);
-    CK(cudaMemsetAsync(d, 0, 8, STREAM));
-    dotK<<<std::min<unsigned>(blocks(n), 1024), 256, 0, STREAM>>>(a, b, n, d);
-    double h; CK(cudaMemcpyAsync(&h, d, 8, cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+    const unsigned grid = std::min<unsigned>(blocks(n), 1024);
+    double* d = (double*)ARENA.get(2 * (size_t)grid);
+    dotK<<<grid, 256, 0, STREAM>>>(a, b, n, d);
+    std::vector<double> part(grid);
+    CK(cudaMemcpyAsync(part.data(), d, grid * sizeof(double), cudaMemcpyDeviceToHost, STREAM)); CK(cudaStreamSynchronize(STREAM));
+    double h = 0; for (double v : part) h += v;
     return h;
   }
 

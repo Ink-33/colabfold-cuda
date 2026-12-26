@@ -61,14 +61,16 @@ def ideal_bonds(conformer, cache, code):
 
 def parse_pdb_residues(text):
     """ATOM/HETATM records, in file order, grouped into residues."""
-    residues, current = [], None
+    residues, previous = [], None
     for line in text.split("\n"):
         if not (line.startswith("ATOM") or line.startswith("HETATM")):
             continue
         name, code, chain = line[12:16].strip(), line[17:20].strip(), line[21:22]
         num = number(line[22:26])
         pos = (number(line[30:38]), number(line[38:46]), number(line[46:54]))
-        if current is None or current["number"] != num or current["chain"] != chain or current["code"] != code:
+        key = (chain, num, line[26:27], code)  # the insertion code distinguishes residues at the same number
+        if key != previous:
+            previous = key
             current = {"code": code, "chain": chain, "number": num, "atoms": {}}
             residues.append(current)
         current["atoms"][name] = pos
@@ -80,6 +82,11 @@ def ccd_url(code):
     if not re.fullmatch(r"[A-Z0-9]{1,5}", upper):
         raise ValueError(f"{code} is not a CCD code: expected 1-5 letters or digits")
     return f"https://files.rcsb.org/ligands/download/{upper}.cif"
+
+
+def unquote_cif(v):
+    """Strip one matching pair of outer mmCIF quotes without truncating unquoted primed names like C1'."""
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"') else v
 
 
 def loop_of(text, prefix):
@@ -105,7 +112,7 @@ def loop_of(text, prefix):
             continue
         if t.startswith("_"):
             break
-        fields = [re.sub(r"^['\"]|['\"]$", "", v) for v in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", t)]
+        fields = [unquote_cif(v) for v in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", t)]
         if len(fields) != len(columns):         # a row is one line with every column
             if in_body:
                 break
@@ -113,7 +120,7 @@ def loop_of(text, prefix):
         in_body = True
         rows.append(fields)
     if not rows and single:
-        rows.append([re.sub(r"^['\"]|['\"]$", "", single.get(c, "")) for c in columns])
+        rows.append([unquote_cif(single.get(c, "")) for c in columns])
     return columns, rows
 
 
@@ -224,7 +231,10 @@ def main():
     with open(os.path.join(HERE, "reference-conformers.json")) as f:
         conformers = json.load(f)
     components = {}
-    for code in [c for c in codes.split(",") if c]:
+    for code in codes.split(","):
+        code = code.strip().upper()
+        if not code or code in components:
+            continue
         with urllib.request.urlopen(ccd_url(code), timeout=60) as r:
             components[code] = component_bonds(*component_atoms_and_bonds(r.read().decode()))
     with open(pdb_path) as f:

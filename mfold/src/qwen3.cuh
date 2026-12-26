@@ -39,7 +39,14 @@ inline Config readConfig() {
   c.hidden = (int)M.meta("meta/hidden");
   c.heads = (int)M.meta("meta/heads");
   c.kvHeads = (int)M.meta("meta/kvHeads");
-  c.headDim = (int)M.meta("meta/headDim");
+  // With TILE = 64, attnK needs 4 * (65 * D + 128) bytes of dynamic shared memory.
+  // 186 is the largest even D that fits in 48 KiB without opt-in.
+  const double headDim = M.meta("meta/headDim");
+  if (!(headDim >= 2 && headDim <= 186) || headDim != (int)headDim) {
+    fprintf(stderr, "Error: expected an even headDim in [2, 186], got %g\n", headDim);
+    lfExit(1);
+  }
+  c.headDim = (int)headDim;
   c.inter = (int)M.meta("meta/inter");
   c.vocab = (int)M.meta("meta/vocab");
   c.ctx = (int)M.meta("meta/ctx");
@@ -155,10 +162,15 @@ __global__ void qkNormRopeK(float* __restrict__ qkv, const float* __restrict__ q
   float v = threadIdx.x < D ? p[threadIdx.x] : 0.f;
   float sum = v * v;
   for (int o = 16; o; o >>= 1) sum += __shfl_down_sync(0xffffffff, sum, o);
-  __shared__ float red[2];
+  __shared__ float red[32];
   if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
   __syncthreads();
-  if (!threadIdx.x) red[0] = rsqrtf((red[0] + (D > 32 ? red[1] : 0.f)) / (float)D + eps);
+  if (!threadIdx.x) {
+    float tot = 0.f;
+    const int nwarps = (blockDim.x + 31) / 32;
+    for (int w = 0; w < nwarps; ++w) tot += red[w];
+    red[0] = rsqrtf(tot / (float)D + eps);
+  }
   __syncthreads();
   if (threadIdx.x < D) s[threadIdx.x] = v * red[0] * scale[threadIdx.x];
   __syncthreads();
@@ -201,17 +213,17 @@ __global__ void attnK(const float* __restrict__ qkv, const float* __restrict__ K
     for (int idx = d; idx < n * D; idx += D)        // (coalesced: a whole key's row across the D threads)
       Ks[(idx / D) * (D + 1) + idx % D] = K[(size_t)(k0 + idx / D) * kStride + (size_t)kh * D + idx % D];
     __syncthreads();
-    if (d < n) {
+    for (int j = d; j < n; j += D) {
       float dot = 0.f;
-      for (int t = 0; t < D; ++t) dot += qs[t] * Ks[d * (D + 1) + t];
-      sc[d] = dot * scale;
+      for (int t = 0; t < D; ++t) dot += qs[t] * Ks[j * (D + 1) + t];
+      sc[j] = dot * scale;
     }
     __syncthreads();
     float tm = -INFINITY;                           // (every thread scans the tile: a broadcast read, no reduction)
     for (int i = 0; i < n; ++i) tm = fmaxf(tm, sc[i]);
     float mNew = fmaxf(m, tm);
     __syncthreads();                                // (every thread has read sc before it becomes the weights)
-    if (d < n) sc[d] = __expf(sc[d] - mNew);
+    for (int j = d; j < n; j += D) sc[j] = __expf(sc[j] - mNew);
     __syncthreads();
     float corr = __expf(m - mNew);
     acc *= corr; l *= corr; m = mNew;
@@ -229,6 +241,50 @@ __global__ void attnK(const float* __restrict__ qkv, const float* __restrict__ K
     acc += w * V[(size_t)mine * kStride + (size_t)kh * D + d];
   }
   out[(size_t)r * heads * D + (size_t)h * D + d] = acc / l;
+}
+
+// Four query heads share one KV head. A (64, 4) block loads each K and V row once, with two warps
+// per query head. Keep attnK's 64-key softmax tiles and its order of accumulation within a tile.
+__global__ void attnGqa4K(const float* __restrict__ qkv, const float* __restrict__ K, const float* __restrict__ V,
+                          float* __restrict__ out, const int* __restrict__ limit, const int* __restrict__ own,
+                          int heads, int qStride, int kStride, float scale) {
+  constexpr int D = 64, GROUP = 4;
+  int r = blockIdx.x, kh = blockIdx.y, g = threadIdx.y, d = threadIdx.x;
+  int h = kh * GROUP + g;
+  size_t col = (size_t)kh * D + d;
+  __shared__ float qs[GROUP][D], tile[D][D + 1], weights[GROUP][D], warpMax[GROUP][2];
+  qs[g][d] = qkv[(size_t)r * qStride + (size_t)h * D + d];
+  float acc = 0.f, m = -INFINITY, l = 0.f;
+  int lim = limit[r], mine = own ? own[r] : -1;
+  int tiles = (lim + D - 1) / D;
+  for (int t = 0; t < tiles + (mine >= 0); ++t) {
+    // The step's own key is a separate update even when the final prefix tile has room.
+    int k0 = t == tiles ? mine : t * D;
+    int n = t == tiles ? 1 : min(D, lim - k0);
+    for (int i = g; i < n; i += GROUP) tile[i][d] = K[(size_t)(k0 + i) * kStride + col];
+    __syncthreads();
+
+    float score = -INFINITY;
+    if (d < n) {
+      float dot = 0.f;
+      for (int i = 0; i < D; ++i) dot += qs[g][i] * tile[d][i];
+      score = dot * scale;
+    }
+    float mx = score;
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffff, mx, o));
+    if ((d & 31) == 0) warpMax[g][d >> 5] = mx;
+    __syncthreads();      // both maxima ready, all four heads done reading K
+
+    float mNew = fmaxf(m, fmaxf(warpMax[g][0], warpMax[g][1]));
+    if (d < n) weights[g][d] = __expf(score - mNew);
+    for (int i = g; i < n; i += GROUP) tile[i][d] = V[(size_t)(k0 + i) * kStride + col];
+    __syncthreads();
+    float corr = __expf(m - mNew);
+    acc *= corr; l *= corr; m = mNew;
+    for (int i = 0; i < n; ++i) { l += weights[g][i]; acc += weights[g][i] * tile[i][d]; }
+    __syncthreads();      // V must survive until all heads have consumed it
+  }
+  out[((size_t)r * heads + h) * D + d] = acc / l;
 }
 
 // the key and value halves of one block's qkv, copied into the cache at [slot0 ...]
@@ -278,21 +334,28 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
   ropeTableK<<<blocks((size_t)rows * half), 256, 0, STREAM>>>(inv, cosSin, rows, half, pos0, posStride);
 
   float scale = 1.f / sqrtf((float)D);
+  // One thread per component and full warps for the shuffle. Keep the original two warps for D <= 64.
+  const unsigned qkThreads = D <= 64 ? 64u : 32u * blocks(D, 32);
   for (int l = 0; l < c.layers; ++l) {
     rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "attnNorm"), rows, C, c.rmsEps);
     gemm(xn, blockW(l, "qkv"), qkv, rows, C, qkvCols);
     dim3 g(rows, c.heads + c.kvHeads);
-    qkNormRopeK<<<g, 64, D * sizeof(float), STREAM>>>(qkv, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin, rows,
-                                                      c.heads, c.kvHeads, D, c.rmsEps);
+    qkNormRopeK<<<g, qkThreads, D * sizeof(float), STREAM>>>(qkv, blockW(l, "qNorm"), blockW(l, "kNorm"), cosSin, rows,
+                                                             c.heads, c.kvHeads, D, c.rmsEps);
     float* Kl = K + (size_t)l * cacheRows * c.kvHeads * D;
     float* Vl = V + (size_t)l * cacheRows * c.kvHeads * D;
     stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
                                                                        slot0);
-    dim3 ga(rows, c.heads);
-    constexpr int TILE = 64;
-    size_t shared = ((size_t)D + (size_t)TILE * (D + 1) + TILE) * sizeof(float);
-    attnK<TILE><<<ga, D, shared, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads, c.kvHeads, D, qkvCols,
-                                           c.kvHeads * D, scale);
+    if (D == 64 && c.heads == 4 * c.kvHeads) {
+      attnGqa4K<<<dim3(rows, c.kvHeads), dim3(64, 4), 0, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads,
+                                                                   qkvCols, c.kvHeads * D, scale);
+    } else {
+      dim3 ga(rows, c.heads);
+      constexpr int TILE = 64;
+      size_t shared = ((size_t)D + (size_t)TILE * (D + 1) + TILE) * sizeof(float);
+      attnK<TILE><<<ga, D, shared, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads, c.kvHeads, D, qkvCols,
+                                             c.kvHeads * D, scale);
+    }
     gemm(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C);
     addK<<<blocks((size_t)rows * C), 256, 0, STREAM>>>(x, proj, (size_t)rows * C);
 

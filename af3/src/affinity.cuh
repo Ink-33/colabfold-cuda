@@ -122,7 +122,7 @@ inline AffinityOut affinityModule(const float* trunkPair, const float* sInputs, 
   affinityMaskK<<<blocks(pairs), 256, 0, STREAM>>>(binder, receptor, mask, n, true);
 
   float* base = scratch<float>("aff.z", pairs * C);
-  if (TRUNK_PAIR16) affinitySelectK<__nv_bfloat16><<<blocks(pairs * C), 256, 0, STREAM>>>(trunkPair, mask, base, pairs, C);
+  if (TRUNK_PAIR16) affinitySelectK<P16><<<blocks(pairs * C), 256, 0, STREAM>>>(trunkPair, mask, base, pairs, C);
   else affinitySelectK<float><<<blocks(pairs * C), 256, 0, STREAM>>>(trunkPair, mask, base, pairs, C);
   float* zn = scratch<float>("aff.zn", pairs * C);
   layerNorm2<float, float>(base, zn, pairs, C, P + ".zNormScale", P + ".zNormOffset");

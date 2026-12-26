@@ -64,6 +64,10 @@ so MSA search is held constant rather than benchmarked.
   - 8ork's protein–ligand interface: OpenStructure's ligand scorer crashes when the crystal's 12 MSE residues meet a
     model's MET. The crystal scores against itself, but not once written as a model would write it.
 
+**6. Compare two modes: `pool.py`.**
+- Takes a default run and a mode's run for each model, and pools the paired change in the share of acceptable interfaces.
+- An 8-bit or approximate mode passes when the whole 95% interval of that change is above -2 points.
+
 ## Setup
 
 These all live outside the repo. `<fb>` is any working directory.

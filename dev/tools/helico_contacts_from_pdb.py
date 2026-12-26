@@ -8,20 +8,36 @@ listed, so every other pair is UNKNOWN - a predictor's list (the deployment path
 """
 import math, sys
 
-pdb, chain = sys.argv[1], sys.argv[2]
-order, atoms = [], {}
-for line in open(pdb):
-    if not line.startswith(("ATOM", "HETATM")) or line[21] != chain:
-        continue
-    key, name = line[22:27], line[12:16].strip()
-    if name == "CA" and key not in atoms:
-        order.append(key); atoms[key] = {}
-    if key in atoms and name in ("CA", "CB"):
-        atoms[key].setdefault(name, (float(line[30:38]), float(line[38:46]), float(line[46:54])))
-rep = [atoms[k].get("CB", atoms[k]["CA"]) for k in order]
-n = len(rep)
-print("# %s chain %s: %d residues; CB (CA for Gly) within 8 A and |i - j| >= 6, present - every other pair unknown" % (pdb.split("/")[-1], chain, n))
-for i in range(n):
-    for j in range(i + 6, n):
-        if math.dist(rep[i], rep[j]) < 8.0:
-            print("%d %d" % (i + 1, j + 1))
+
+def contacts_from_pdb(pdb, chain):
+    order, names, atoms = [], {}, {}
+    with open(pdb) as f:
+        for line in f:
+            if not line.startswith(("ATOM", "HETATM")) or line[21] != chain:
+                continue
+            key, raw = line[22:27], line[12:16]
+            if raw == " CA ":
+                if key not in names:
+                    names[key] = line[17:20]
+                    order.append(key)
+                atoms.setdefault(key, {}).setdefault("CA", (float(line[30:38]), float(line[38:46]), float(line[46:54])))
+            elif raw == " CB ":
+                atoms.setdefault(key, {}).setdefault("CB", (float(line[30:38]), float(line[38:46]), float(line[46:54])))
+    # A missing CB leaves the contact unknown. Keep its residue in the numbering.
+    rep = [atoms[k].get("CA" if names[k] == "GLY" else "CB") for k in order]
+    n = len(rep)
+    pairs = [(i + 1, j + 1) for i in range(n) if rep[i] is not None
+             for j in range(i + 6, n) if rep[j] is not None and math.dist(rep[i], rep[j]) < 8.0]
+    return n, pairs
+
+
+def main():
+    pdb, chain = sys.argv[1], sys.argv[2]
+    n, pairs = contacts_from_pdb(pdb, chain)
+    print("# %s chain %s: %d residues; CB (CA for Gly) within 8 A and |i - j| >= 6, present - every other pair unknown" % (pdb.split("/")[-1], chain, n))
+    for i, j in pairs:
+        print("%d %d" % (i, j))
+
+
+if __name__ == "__main__":
+    main()

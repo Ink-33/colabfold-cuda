@@ -36,14 +36,18 @@ def main():
     w = fe['input_projs.TOKEN_PAIR.0.weight'].numpy()          # [512, 163]
     b = fe['input_projs.TOKEN_PAIR.0.bias'].numpy()            # [512]
     wb = bond['weight'].numpy()                                 # [512, 1]
-    if w.shape != (512, 163) or wb.shape != (512, 1):
-        raise SystemExit('unexpected shapes %s %s' % (w.shape, wb.shape))
+    if w.shape != (512, 163) or wb.shape != (512, 1) or b.shape != (512,):
+        raise SystemExit('unexpected shapes %s %s %s' % (w.shape, wb.shape, b.shape))
     half = w.shape[0] // 2
-    tensors = {
-        'diffuser/chai1_structure_token_pair/weights': np.ascontiguousarray(w[half:].T, '<f4'),
-        'diffuser/chai1_structure_token_pair/bias': np.ascontiguousarray(b[half:], '<f4'),
-        'diffuser/chai1_structure_bond/weights': np.ascontiguousarray(wb[half:].T, '<f4'),
-    }
+    with np.errstate(over='ignore'):
+        tensors = {
+            'diffuser/chai1_structure_token_pair/weights': np.ascontiguousarray(w[half:].T, '<f4'),
+            'diffuser/chai1_structure_token_pair/bias': np.ascontiguousarray(b[half:], '<f4'),
+            'diffuser/chai1_structure_bond/weights': np.ascontiguousarray(wb[half:].T, '<f4'),
+        }
+    for name, values in tensors.items():
+        if not np.isfinite(values).all():
+            raise SystemExit('%s contains non-finite float32 values' % name)
     manifest = json.loads((bundle / 'manifest.json').read_text())
     shard = 'weights-chai1-structure.f32.bin'
     offset, records = 0, manifest['tensors']
