@@ -2328,7 +2328,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
                                     plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     triangleOutRun<64, 4, float>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                  PH(T + "/output_projection/weights", blk), t2, dst, L, Lp,
-                                 P(T + "/output_projection/bias", blk), {}, w.wout, true, w.woutM8);
+                                 P(T + "/output_projection/bias", blk), {}, w.wout, true, /*K=*/C, w.woutM8);
     return;
   }
   if (FAST && C == 128 && triFusedFits<__nv_bfloat16>()) {
