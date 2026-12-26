@@ -873,7 +873,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     float acc[NC / 8][4] = {};
     constexpr int N2 = NC / 16, STEPS = KS * N2;
     const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
-    auto gemmGeneric = [&]() {          // (kept a callable so the m8 arm below replaces it rather than duplicating it)
+#if LF_M8N8K4
+    auto gemmGeneric = [&]() {          // (a callable only where the m8 arm exists, so that arm replaces it: wrapping the
+                                        // body costs the LIVE forms their scheduling elsewhere - 22 of 108 instances at sm_80)
     if constexpr (C == 512 && N2 == 1) {
       uint32_t f0, f1, f2, f3;
       uint32_t fb[4];
@@ -906,7 +908,6 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       }
     }
     };
-#if LF_M8N8K4
     if constexpr (M8T) {
       // m8tile rides WITH the tile: fast.cuh lays Wout [col][k] and passes the flag down, so this arm and the prepack
       // cannot disagree. (A runtime flag and not a compile-time one, because the host took the old [k][NC] tile through
@@ -934,7 +935,39 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       gemmGeneric();
     }
 #else
-    gemmGeneric();
+    // the same body, written out: this is what faster compiles, and the wrapper above is what made 22 of the 108
+    // instantiations assemble differently at sm_80 (2,488 instructions against 2,560 on the 256-channel LIVE form)
+    if constexpr (C == 512 && N2 == 1) {
+      uint32_t f0, f1, f2, f3;
+      uint32_t fb[4];
+      ldsm4t(fb, w + stageSw<NC>(kl, cl));
+      f0 = fb[0]; f1 = fb[1]; f2 = fb[2]; f3 = fb[3];
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        if constexpr (LIVE) { if (ks >= ksLim) break; }
+        mma16816(acc[0], xa[ks], f0, f1);
+        if (ks + 1 < ksLim) {
+          ldsm4t(fb, w + stageSw<NC>((ks + 1) * 16 + kl, cl));
+          f0 = fb[0]; f1 = fb[1];
+        }
+        mma16816(acc[1], xa[ks], f2, f3);
+        f2 = fb[2]; f3 = fb[3];
+      }
+    } else {
+      uint32_t fb[2][4];
+      ldsm4t(fb[0], w + stageSw<NC>(kl, cl));
+#pragma unroll
+      for (int s = 0; s < STEPS; ++s) {
+        if constexpr (LIVE) { if (s >= ksLim * N2) break; }
+        const int cur = s & 1, ks = s / N2, n2 = s % N2;
+        if (s + 1 < ksLim * N2) {
+          const int nks = (s + 1) / N2, nn2 = (s + 1) % N2;
+          ldsm4t(fb[cur ^ 1], w + stageSw<NC>(nks * 16 + kl, nn2 * 16 + cl));
+        }
+        mma16816(acc[2 * n2], xa[ks], fb[cur][0], fb[cur][1]);
+        mma16816(acc[2 * n2 + 1], xa[ks], fb[cur][2], fb[cur][3]);
+      }
+    }
 #endif
 #pragma unroll
     for (int nt = 0; nt < NC / 8; ++nt) {
