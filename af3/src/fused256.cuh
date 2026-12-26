@@ -424,6 +424,9 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
   // M8T: the arm Volta's m8n8k4 takes (AF2's pair track: 64 channels, a float product, the output bias). Its
   // tile is laid [col][k] by tileRowsM8, which is why it is a template-level fact and not a runtime one.
   constexpr bool M8T = C == 64 && sizeof(TP) == 4 && BIAS;
+  // (the m8 arm walks all KS planes - its qm8 repack and its weight read stop at the tile's C - so it cannot run a
+  // LIVE form, and it does not have to: the two want products of different widths)
+  static_assert(!(M8T && LIVE), "the m8 tile takes a 4-byte product; LIVE only exists for the 16-bit one");
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + (VEC ? 8 : 0), KS = C / 16;
   const int kLim = LIVE ? K : C;
   const int ksLim = LIVE ? (K >> 4) : KS;
