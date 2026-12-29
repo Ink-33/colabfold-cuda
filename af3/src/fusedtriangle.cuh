@@ -663,6 +663,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
   // SCL is the log2 of the divisor the product was scaled by before it was written here (0 where it was
   // not scaled).  The scale takes the channel variance down by 2^-2SCL, so this floor has to come down
   // with it; left as it was, the norm is a slightly different function of the same data.
+  static_assert(SCL >= 0 && SCL <= 15, "SCL is the log2 of the product divisor; 4^SCL must stay in range");
   constexpr float kNormEps = 1e-5f / (float)((1u << SCL) * (1u << SCL));
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + PV, LDX = C + 8, LDW = C + 8, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -747,6 +748,7 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
     float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias = nullptr) {
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);
+  static_assert(SCL >= 0 && SCL <= 15, "SCL is the log2 of the product divisor; 4^SCL must stay in range");
   constexpr float kNormEps = 1e-5f / (float)((1u << SCL) * (1u << SCL));   // (see triOutK: scales with the divisor)
   constexpr int R = 16 * WARPS, NTH = 32 * WARPS, LDP = R + PV, LDX = C + 8, LDW = C + 8, KS = C / 16, NT = C / 8;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -1184,7 +1186,7 @@ void triOut128(const TP* prod, const std::string& pre, const half* t2, float* pa
 // flag (fl90::pvOvfDev(), the slot fl90::pvOverflowed() reads in af3.cu after the trunk) as soon as a
 // product contains a non-finite element; the seed group is then re-run with PV_HACC_OFF set and the
 // triangle takes the bf16 arm.  Launched after the contraction has written the product and before the
-// out kernel consumes it; skipped when ovf is null (the caller holds the flag).
+// out kernel consumes it; the dispatch admits this arm only with the flag armed, so ovf is never null.
 template <class TP>
 __global__ void triProdOvfK(const TP* __restrict__ prod, size_t elems, unsigned* __restrict__ ovf) {
   unsigned bad = 0u;
@@ -1195,9 +1197,10 @@ __global__ void triProdOvfK(const TP* __restrict__ prod, size_t elems, unsigned*
   }
   if (__syncthreads_or(bad != 0) && threadIdx.x == 0) atomicExch(ovf, 1u);
 }
-inline void triProdOvfCheck(const void* prod, size_t elems, int bytes, unsigned* ovf) {
+template <class TP>
+inline void triProdOvfCheck(const TP* prod, size_t elems, unsigned* ovf) {
   if (!ovf) return;
-  if (bytes == 2)
+  if constexpr (sizeof(TP) == 2)
     triProdOvfK<unsigned short><<<256, 256, 0, STREAM>>>((const unsigned short*)prod, elems, ovf);
   else
     triProdOvfK<float><<<256, 256, 0, STREAM>>>((const float*)prod, elems, ovf);
