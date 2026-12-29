@@ -1,0 +1,1 @@
+8r9t structure comparison sheets (seed 101 top picks; side and top-down views). Experimental reference, bf16 (A), half product #1153 (B), half eps-unshrunk (C), FP32-product 143d0e98 (D), and a --f32 run.
