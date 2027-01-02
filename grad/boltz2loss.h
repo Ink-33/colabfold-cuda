@@ -52,6 +52,18 @@
 #endif
 #include "of3loss.h"
 
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST && !defined(LF_GRAD_B2_DIFF_HOST_IMPL)
+#define B2_LOSS_HOST_DECL_ONLY 1
+#else
+#define B2_LOSS_HOST_DECL_ONLY 0
+#endif
+#if defined(LF_GRAD_B2_DIFF_HOST_IMPL) && LF_GRAD_B2_DIFF_HOST_IMPL
+#define B2_DIFF_API
+#else
+#define B2_DIFF_API inline
+#endif
+#define B2_LOSS_HOST_FULL 1
+
 namespace b2 {
 
 using of3::crossEntropy;
@@ -171,6 +183,22 @@ struct PodBuf {
   inline size_t bytes() const noexcept { return cap * sizeof(T); }
 };
 
+// Ziv fast-path exp is certified against glibc >= 2.27 (max <= 0.502 ULP) and Apple libm; other libms use std::exp.
+#if (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))) || defined(__APPLE__)
+#define B2_HAVE_ZIV_EXP 1
+#else
+#define B2_HAVE_ZIV_EXP 0
+#endif
+
+static inline bool zivExpOk() noexcept {
+#if B2_HAVE_ZIV_EXP
+  return std::fegetround() == FE_TONEAREST;
+#else
+  return false;
+#endif
+}
+
+#if !B2_LOSS_HOST_DECL_ONLY
 // Exact 128-entry double-double table for 2^(j/128), built via 7 double-double sqrts + binary exponentiation.
 struct ExpTab128 {
   alignas(64) double hi[128];
@@ -225,20 +253,6 @@ static constexpr double kExpInvLn2_128 = 184.664965233787316180756757976;
 static constexpr double kExpShift      = 6755399441055744.0;          // 1.5 * 2^52
 static constexpr double kExpLn2Hi_128  = 0x1.62e42fefp-8;             // exact top 33 bits of ln(2)/128
 static constexpr double kExpLn2Lo_128  = 0x1.473de6af278edp-41;       // exact residual of ln(2)/128
-// Ziv fast-path exp is certified against glibc >= 2.27 (max <= 0.502 ULP) and Apple libm; other libms use std::exp.
-#if (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))) || defined(__APPLE__)
-#define B2_HAVE_ZIV_EXP 1
-#else
-#define B2_HAVE_ZIV_EXP 0
-#endif
-
-static inline bool zivExpOk() noexcept {
-#if B2_HAVE_ZIV_EXP
-  return std::fegetround() == FE_TONEAREST;
-#else
-  return false;
-#endif
-}
 
 #if B2_HAVE_ZIV_EXP
 // Ziv certification threshold: 0.94 * 2^-53 = 0.47 ULP on [1, 2), leaving a 0.03 ULP safety margin
@@ -706,7 +720,7 @@ static inline uint32_t exp4NeonZiv(float64x2_t vx0, float64x2_t vx1, double* __r
 #endif
 #endif
 
-static inline void exp4Fast(const double x[4], double y[4], bool zivOk = zivExpOk()) noexcept {
+static inline void exp4FastImpl(const double x[4], double y[4], bool zivOk = zivExpOk()) noexcept {
 #if B2_HAVE_ZIV_EXP
   if (zivOk) {
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
@@ -729,25 +743,51 @@ static inline void exp4Fast(const double x[4], double y[4], bool zivOk = zivExpO
 #endif
   for (int k = 0; k < 4; ++k) y[k] = std::exp(x[k]);
 }
+#endif  // !B2_LOSS_HOST_DECL_ONLY
+
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+void exp4FastHost(const double x[4], double y[4], bool zivOk) noexcept;
+#endif
+
+static inline void exp4Fast(const double x[4], double y[4], bool zivOk = zivExpOk()) noexcept {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  exp4FastHost(x, y, zivOk);
+#else
+  exp4FastImpl(x, y, zivOk);
+#endif
+}
 
 #define B2_DIFF_HAS_SIMD_DISPATCH 1
 
 // With a host object (LF_GRAD_B2_DIFF_HOST=1), only boltz2loss_host.cpp sees
-// the ISA-specific diffusion kernels and runtime dispatch; callers see declarations
+// the ISA-specific kernels and runtime dispatch; callers see declarations
 // only. Keep the header-only path intact for standalone callers.
-#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST && !defined(LF_GRAD_B2_DIFF_HOST_IMPL)
+#if B2_LOSS_HOST_DECL_ONLY
 void setDiffSimdTierCap(int maxTier) noexcept;
 int diffSimdTierCap() noexcept;
 bool diffTuContractsFma() noexcept;
 int diffSimdMode() noexcept;
 const char* diffSimdName(int mode) noexcept;
 const char* diffSimdName() noexcept;
+int lossHostSimdMode() noexcept;
+const char* lossHostSimdName(int mode) noexcept;
+const char* lossHostSimdName() noexcept;
 #else
-#ifdef LF_GRAD_B2_DIFF_HOST_IMPL
-#define B2_DIFF_API
-#else
-#define B2_DIFF_API inline
+B2_DIFF_API int lossHostSimdMode() noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+  if (cpuHasAvx512()) return 2;
+  if (cpuHasAvx2Fma()) return 1;
 #endif
+  return 0;
+}
+B2_DIFF_API const char* lossHostSimdName(int mode) noexcept {
+  switch (mode) {
+    case 2: return "avx512";
+    case 1: return "avx2";
+    default: return "scalar";
+  }
+}
+B2_DIFF_API const char* lossHostSimdName() noexcept { return lossHostSimdName(lossHostSimdMode()); }
 
 struct DiffVox {
   int64_t cx, cy, cz;
@@ -934,7 +974,7 @@ static inline uint32_t evalDiffHitsScalar(
     const double del = std::fabs(dg - dp);
     const double exArg[4] = {-(0.5 - del), -(1.0 - del), -(2.0 - del), -(4.0 - del)};
     double exVal[4];
-    exp4Fast(exArg, exVal, zivOk);
+    exp4FastImpl(exArg, exVal, zivOk);
     double e = 0;
     if constexpr (WantDx) {
       double de = 0;
@@ -1580,13 +1620,13 @@ static void scatterDiffRowAvx2(const double* __restrict__ up, const uint32_t* __
 
 // 0-ULP bit-identical crossEntropy using Ziv-certified SIMD exp (AVX-512 / AVX2 / NEON) and branchless SIMD gradient update.
 template <class R>
-inline double crossEntropyFast(const R* __restrict__ lg, int K, int bin, double scale, double* __restrict__ g) {
+static inline double crossEntropyFastImpl(const R* __restrict__ lg, int K, int bin, double scale, double* __restrict__ g) {
   if (K <= 0 || bin < 0 || bin >= K) return 0;
   if (K > 128) return of3::crossEntropy(lg, K, bin, scale, g);
   if constexpr (!std::is_same_v<R, float> && !std::is_same_v<R, double>) {
     return of3::crossEntropy(lg, K, bin, scale, g);
   }
-#if B2_HAVE_ZIV_EXP
+#if B2_HAVE_ZIV_EXP && !B2_LOSS_HOST_DECL_ONLY
   if (!zivExpOk()) return of3::crossEntropy(lg, K, bin, scale, g);
   {
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
@@ -1704,6 +1744,24 @@ inline double crossEntropyFast(const R* __restrict__ lg, int K, int bin, double 
     for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
   }
   return target == 0 ? std::log1p(other) : std::log(z) - target;
+}
+
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+double crossEntropyFastHost(const float* lg, int K, int bin, double scale, double* g);
+double crossEntropyFastHost(const double* lg, int K, int bin, double scale, double* g);
+#endif
+
+template <class R>
+inline double crossEntropyFast(const R* __restrict__ lg, int K, int bin, double scale, double* __restrict__ g) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return crossEntropyFastHost(lg, K, bin, scale, g);
+  } else {
+    return crossEntropyFastImpl(lg, K, bin, scale, g);
+  }
+#else
+  return crossEntropyFastImpl(lg, K, bin, scale, g);
+#endif
 }
 
 struct EdgeBinTable {
@@ -2006,7 +2064,7 @@ B2_DIFF_API Diffusion diffusionLoss(const Layout& B, const std::vector<double>& 
           const double del = std::fabs(dg - dp);
           const double exArg[4] = {-(0.5 - del), -(1.0 - del), -(2.0 - del), -(4.0 - del)};
           double exVal[4];
-          detail::exp4Fast(exArg, exVal, zivOk);
+          detail::exp4FastImpl(exArg, exVal, zivOk);
           double e = 0, de = 0;
           for (int q = 0; q < 4; ++q) {
             const double s = 1.0 / (1.0 + exVal[q]);
@@ -2326,7 +2384,6 @@ B2_DIFF_API Diffusion diffusionLoss(const Layout& B, const std::vector<double>& 
   D.total = W.mse * lw * D.mse + D.lddt;
   return D;
 }
-#undef B2_DIFF_API
 #endif
 
 // ---------------------------------------------------------------- distogram (distogram_loss, one conformer)
@@ -2343,8 +2400,9 @@ inline int edgeBin(double v, double lo, double hi, int K) {      // (v > linspac
   return b;
 }
 
-template <class R> inline double distogramLoss(const Layout& B, const std::vector<double>& xt, const std::vector<double>& gm,
-                                                const R* logits, int K, double scale, double* g) {
+namespace detail {
+template <class R> static inline double distogramLossImpl(const Layout& B, const std::vector<double>& xt, const std::vector<double>& gm,
+                                                          const R* logits, int K, double scale, double* g) {
   const int n = B.n;
   if (n <= 0 || K <= 0) return 0.0;
   const size_t xtAtoms = xt.size() / 3;
@@ -2395,20 +2453,41 @@ template <class R> inline double distogramLoss(const Layout& B, const std::vecto
         sq += d1 * d1;
         sq += d2 * d2;
         const size_t ij = rowOff + (size_t)j;
-        part += detail::crossEntropyFast(logits + ij * K, K, binTab(detail::sqrtNonNeg(sq)),
-                                         sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyFastImpl(logits + ij * K, K, binTab(detail::sqrtNonNeg(sq)),
+                                             sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
   });
   return sum / den;
 }
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+double distogramLossHost(const Layout& B, const std::vector<double>& xt, const std::vector<double>& gm,
+                         const float* logits, int K, double scale, double* g);
+double distogramLossHost(const Layout& B, const std::vector<double>& xt, const std::vector<double>& gm,
+                         const double* logits, int K, double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double distogramLoss(const Layout& B, const std::vector<double>& xt, const std::vector<double>& gm,
+                                                const R* logits, int K, double scale, double* g) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::distogramLossHost(B, xt, gm, logits, K, scale, g);
+  } else {
+    return detail::distogramLossImpl(B, xt, gm, logits, K, scale, g);
+  }
+#else
+  return detail::distogramLossImpl(B, xt, gm, logits, K, scale, g);
+#endif
+}
 
 // ---------------------------------------------------------------- confidence (confidence_loss, token level)
 // pLDDT: logits at [n * stride] (the token's at t * stride, K bins)
-template <class R> inline double plddtLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
-                                            const std::vector<double>& gm, const R* logits, int K, size_t stride,
-                                            double scale, double* g) {
+namespace detail {
+template <class R> static inline double plddtLossImpl(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                                      const std::vector<double>& gm, const R* logits, int K, size_t stride,
+                                                      double scale, double* g) {
   const int n = B.n;
   if (!B.L || n <= 0 || K <= 0) return 0.0;
   const of3::Layout& L = *B.L;
@@ -2617,7 +2696,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
         }
       }
 
-#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__) && !B2_LOSS_HOST_DECL_ONLY
       const bool useAvx512 = detail::cpuHasAvx512();
       const bool useAvx2 = !useAvx512 && detail::cpuHasAvx2Fma();
 #endif
@@ -2631,7 +2710,7 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
         const double* bpy = sr.py.data() + start;
         const double* bpz = sr.pz.data() + start;
         const int* bm = sr.m.data() + start;
-#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__) && !B2_LOSS_HOST_DECL_ONLY
         if (useAvx512 && cntB >= 4) {
           detail::filterPlddtBucketAvx512(tx, ty, tz, px, py, pz, l, cut, cut2,
                                           btx, bty, btz, bpx, bpy, bpz, bm, cntB, q4, cntI);
@@ -2734,11 +2813,34 @@ template <class R> inline double plddtLoss(const Layout& B, const std::vector<do
   double sum = 0;
   for (int t = 0; t < n; ++t) {
     if (bin[(size_t)t] >= 0) {
-      sum += detail::crossEntropyFast(logits + (size_t)t * stride, K, bin[(size_t)t], sc,
-                                      g ? g + (size_t)t * stride : nullptr);
+      sum += detail::crossEntropyFastImpl(logits + (size_t)t * stride, K, bin[(size_t)t], sc,
+                                          g ? g + (size_t)t * stride : nullptr);
     }
   }
   return sum / den;
+}
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+double plddtLossHost(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                     const std::vector<double>& gm, const float* logits, int K, size_t stride,
+                     double scale, double* g);
+double plddtLossHost(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                     const std::vector<double>& gm, const double* logits, int K, size_t stride,
+                     double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double plddtLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                            const std::vector<double>& gm, const R* logits, int K, size_t stride,
+                                            double scale, double* g) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::plddtLossHost(B, x, xt, gm, logits, K, stride, scale, g);
+  } else {
+    return detail::plddtLossImpl(B, x, xt, gm, logits, K, stride, scale, g);
+  }
+#else
+  return detail::plddtLossImpl(B, x, xt, gm, logits, K, stride, scale, g);
+#endif
 }
 
 inline int errBin(double e, int K) {
@@ -2750,8 +2852,9 @@ inline int errBin(double e, int K) {
 }
 
 // PDE: logits [n * n * K]
-template <class R> inline double pdeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
-                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+namespace detail {
+template <class R> static inline double pdeLossImpl(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                                    const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   const int n = B.n;
   if (n <= 0 || K <= 0) return 0.0;
   const size_t atomLim = std::min({gm.size(), x.size() / 3, xt.size() / 3});
@@ -2794,12 +2897,32 @@ template <class R> inline double pdeLoss(const Layout& B, const std::vector<doub
         double psq = 0; psq += p0 * p0; psq += p1 * p1; psq += p2 * p2;
         const double e = std::fabs(detail::sqrtNonNeg(gsq) - detail::sqrtNonNeg(psq));
         const size_t ij = rowOff + (size_t)ojp[jj];
-        part += detail::crossEntropyFast(logits + ij * K, K, errBin(e, K), sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyFastImpl(logits + ij * K, K, errBin(e, K), sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
   });
   return sum / den;
+}
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+double pdeLossHost(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const float* logits, int K, double scale, double* g);
+double pdeLossHost(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const double* logits, int K, double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double pdeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::pdeLossHost(B, x, xt, gm, logits, K, scale, g);
+  } else {
+    return detail::pdeLossImpl(B, x, xt, gm, logits, K, scale, g);
+  }
+#else
+  return detail::pdeLossImpl(B, x, xt, gm, logits, K, scale, g);
+#endif
 }
 
 // compute_collinear_mask: the arms b - a and b - c
@@ -2880,8 +3003,9 @@ inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& fi, 
 }
 
 // PAE: logits [n * n * K], i the frame token
-template <class R> inline double paeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
-                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+namespace detail {
+template <class R> static inline double paeLossImpl(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                                    const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   const int n = B.n;
   if (!B.L || n <= 0 || K <= 0) return 0.0;
   std::vector<std::array<int, 3>> fp, fg; std::vector<char> cp, cg;
@@ -2939,17 +3063,38 @@ template <class R> inline double paeLoss(const Layout& B, const std::vector<doub
         const double b2 = bp.e3[0] * pd0 + bp.e3[1] * pd1 + bp.e3[2] * pd2;
         const double e = detail::sqrtNonNeg((a0 - b0) * (a0 - b0) + (a1 - b1) * (a1 - b1) + (a2 - b2) * (a2 - b2) + 1e-8);
         const size_t ij = rowOff + (size_t)tjp[jj];
-        part += detail::crossEntropyFast(logits + ij * K, K, errBin(e, K), sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyFastImpl(logits + ij * K, K, errBin(e, K), sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
   });
   return sum / den;
 }
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+double paeLossHost(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const float* logits, int K, double scale, double* g);
+double paeLossHost(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const double* logits, int K, double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double paeLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                          const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::paeLossHost(B, x, xt, gm, logits, K, scale, g);
+  } else {
+    return detail::paeLossImpl(B, x, xt, gm, logits, K, scale, g);
+  }
+#else
+  return detail::paeLossImpl(B, x, xt, gm, logits, K, scale, g);
+#endif
+}
 // resolved: logits at [n * stride] (2 a token), class 0 where its distogram atom is resolved
 
-template <class R> inline double resolvedLoss(const Layout& B, const std::vector<double>& gm, const R* logits, size_t stride,
-                                               double scale, double* g) {
+namespace detail {
+template <class R> static inline double resolvedLossImpl(const Layout& B, const std::vector<double>& gm, const R* logits, size_t stride,
+                                                         double scale, double* g) {
   if (B.n <= 0) return 0.0;
   const double den = 1e-7 + B.n;
   const double sc = scale / den;
@@ -2957,15 +3102,36 @@ template <class R> inline double resolvedLoss(const Layout& B, const std::vector
   for (int t = 0; t < B.n; ++t) {
     const bool res = (size_t)t < B.rep.size() && B.rep[(size_t)t] >= 0 &&
                      (size_t)B.rep[(size_t)t] < gm.size() && gm[(size_t)B.rep[(size_t)t]] > 0;
-    sum += detail::crossEntropyFast(logits + (size_t)t * stride, 2, res ? 0 : 1, sc, g ? g + (size_t)t * stride : nullptr);
+    sum += detail::crossEntropyFastImpl(logits + (size_t)t * stride, 2, res ? 0 : 1, sc, g ? g + (size_t)t * stride : nullptr);
   }
   return sum / den;
+}
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+double resolvedLossHost(const Layout& B, const std::vector<double>& gm, const float* logits, size_t stride,
+                        double scale, double* g);
+double resolvedLossHost(const Layout& B, const std::vector<double>& gm, const double* logits, size_t stride,
+                        double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double resolvedLoss(const Layout& B, const std::vector<double>& gm, const R* logits, size_t stride,
+                                               double scale, double* g) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::resolvedLossHost(B, gm, logits, stride, scale, g);
+  } else {
+    return detail::resolvedLossImpl(B, gm, logits, stride, scale, g);
+  }
+#else
+  return detail::resolvedLossImpl(B, gm, logits, stride, scale, g);
+#endif
 }
 
 // ---------------------------------------------------------------- B-factor (bfactor_loss_fn)
 // logits [n * K]; bf the per-slot B-factors
-template <class R> inline double bfactorLoss(const Layout& B, const std::vector<double>& bf, const R* logits, int K, double scale,
-                                              double* g) {
+namespace detail {
+template <class R> static inline double bfactorLossImpl(const Layout& B, const std::vector<double>& bf, const R* logits, int K, double scale,
+                                                        double* g) {
   if (B.n <= 0 || K <= 0) return 0.0;
   auto okBf = [&](int t) {
     return (size_t)t < B.rep.size() && B.rep[(size_t)t] >= 0 &&
@@ -2979,9 +3145,30 @@ template <class R> inline double bfactorLoss(const Layout& B, const std::vector<
   double sum = 0;
   for (int t = 0; t < B.n; ++t) {
     if (!okBf(t)) continue;
-    sum += detail::crossEntropyFast(logits + (size_t)t * K, K, binTab(bf[(size_t)B.rep[(size_t)t]]), sc, g ? g + (size_t)t * K : nullptr);
+    sum += detail::crossEntropyFastImpl(logits + (size_t)t * K, K, binTab(bf[(size_t)B.rep[(size_t)t]]), sc, g ? g + (size_t)t * K : nullptr);
   }
   return sum / den;
 }
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+double bfactorLossHost(const Layout& B, const std::vector<double>& bf, const float* logits, int K, double scale, double* g);
+double bfactorLossHost(const Layout& B, const std::vector<double>& bf, const double* logits, int K, double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double bfactorLoss(const Layout& B, const std::vector<double>& bf, const R* logits, int K, double scale,
+                                              double* g) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::bfactorLossHost(B, bf, logits, K, scale, g);
+  } else {
+    return detail::bfactorLossImpl(B, bf, logits, K, scale, g);
+  }
+#else
+  return detail::bfactorLossImpl(B, bf, logits, K, scale, g);
+#endif
+}
 
 }  // namespace b2
+
+#undef B2_LOSS_HOST_DECL_ONLY
+#undef B2_DIFF_API
