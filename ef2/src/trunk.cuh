@@ -1838,6 +1838,34 @@ inline bool blocks16Hopper(float* pair, const float* mask, int L, int C, const s
 inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b) {
   std::string B = prefix + "/" + std::to_string(b) + "/";
   bool keepLp16 = false;
+  // V100 (sm_70, m8Runnable()): the C=256 fused256 forms issue mma16816, which below sm_75 is emulated in software
+  // (af3/src/flash.cuh, mma1688Emu). Profile at 261 tokens: 97% of the trunk's GPU time was in the three emulated
+  // kernels; warm trunk 4.77 s at 261 tokens against 0.05 s at 68 tokens, whose length takes the unfused cuBLASLt
+  // path below. So at these lengths and this pair run the unfused path too. PAIR16 marks a bf16-stored pair
+  // (EF2_Z16's bf16 pair, ef2Pair16's p16 buffer, the MSA program's bf16 pair) and keeps its existing path; so does
+  // every image whose loaded code is sm_75 or newer (m8Runnable() false). No new kernels or weights: the L<80
+  // folds' triangleFast / transitionFast / triangleBlockedEf2, only the dispatch here (their sums may round
+  // differently from the fused forms). The budget is triangleFast's seven ftri buffers; transitionFast's
+  // chunk-capped ftr buffers fit the same slots (within roomFor's spare).
+  if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits() && m8Runnable() && !PAIR16) {
+    const int Lp = (L + 7) / 8 * 8;
+    const size_t h = (size_t)L * L * C * sizeof(half);
+    const size_t hp = (size_t)Lp * Lp * C * sizeof(half);
+    const bool fits = roomFor(4 * hp + 9 * h, {
+      {"ftri.a", hp}, {"ftri.b", hp}, {"ftri.prod", 2 * hp}, {"ftri.xn", h},
+      {"ftri.pg", 5 * h}, {"ftri.cn", h}, {"ftri.out", 2 * h}
+    });
+    if (fits) {
+      triangleFast(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
+      triangleFast(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+    } else {
+      releaseScratch({ "ftri." });
+      triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
+      triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
+    }
+    transitionFast(pair, (size_t)L * L, C, B + "pairTransition/");
+    return;
+  }
   // on a card short of room, the triangles in output blocks where the whole forms would not fit with room
   // to spare (the transitions already go a chunk of rows at a time)
   if (FAST && shortPair((size_t)L * L, C)) {
