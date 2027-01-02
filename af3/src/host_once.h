@@ -8,10 +8,21 @@
 //   LF_ONCE_P   pair_driver_tu.cu (for pair-track helpers shared across drivers)
 // with the body inside `#if LF_BODY_O` / `#if LF_BODY_H` / `#if LF_BODY_T` / `#if LF_BODY_P` and `;` in the #else, as a kernel's stands inside `#if LF_OWN(n)`: the other
 // drivers read a declaration. LF_HOST_UNIT names the file: 1 af3.cu, 2 ofold_driver_tu.cu, 3 the heads (with or without af3.cu), 4 the
-// rest, 5 trunk_driver_tu.cu, 6 pair_driver_tu.cu. Where it is not defined (other programs, kernel parts, tests) every body stands and all are plain `inline`.
+// rest, 5 trunk_driver_tu.cu, 6 pair_driver_tu.cu. Where it is not defined (other programs, non-explicit kernel parts, tests) every body stands and all are plain `inline`.
 // A function marked here must read the same in every driver: no LF_*_TU test inside it. On a template the owner has to use every form the
 // others use; one it does not use is an undefined symbol at the link.
-#ifndef LF_HOST_UNIT
+#if !defined(LF_HOST_UNIT) && defined(LF_KSHARD_EXPLICIT) && LF_KSHARD_EXPLICIT
+// Explicit kernel shards instantiate kernels from kshard_forms/*.inc and need no shared host-driver bodies.
+// Only the zero-part shard (LF_OWN(0) == 1) keeps LF_BODY_H so LF_OWN(0) kernels guarded by #if LF_BODY_H stay visible to it.
+#define LF_BODY_O 0
+#define LF_BODY_H LF_OWN(0)
+#define LF_BODY_T 0
+#define LF_BODY_P 0
+#define LF_ONCE_O
+#define LF_ONCE_H inline
+#define LF_ONCE_T
+#define LF_ONCE_P
+#elif !defined(LF_HOST_UNIT)
 #define LF_BODY_O 1
 #define LF_BODY_H 1
 #define LF_BODY_T 1
