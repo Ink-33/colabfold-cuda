@@ -85,7 +85,7 @@ inline bool prepare(const std::string& pre, const float* pair, int n, int C, int
                     const float* gateBias, PackedPair& outPack) {
   outPack = {};
 #if LF_GRIDIN16_TMA_SM12_AUTO
-  if (!autoJob || n < 512 || (C != 256 && C != 384)) return false;
+  if (!autoJob || n < 512 || C != 256) return false;
 #endif
   if (!pair || !PAIR16 || n <= 0 || n > 65535 || Wd <= 0 || Wd > 16384 || (Wd & 63) != 0 || heads <= 0 || heads > 16) return false;
   if (C != 256 && C != 320 && C != 384 && C != 448 && C != 512) return false;
