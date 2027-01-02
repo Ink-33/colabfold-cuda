@@ -2993,6 +2993,44 @@ does. `cf-mfold` gives the same contacts and score files in 7 of 7 settings. The
 again warm, back to back, in both orders, on two H100s and an RTX PRO 6000: none is more than 0.7% slower. The two- and three-row kernels of #2454 are
 automatic on the 450 W Workstation edition alone, so they do not run in these tests; an earlier test that asked for them gave the same files in 48 of 48.
 
+### Batch 87
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `half_or_wide` in `opm90.cuh`, recovery in `msa16.cuh` | WARP (its agent Claude found it and wrote the Hopper part), CODEX | **ESMFold2 with an alignment: a fold could end with exit code 0 and every coordinate NaN** | A sum of the alignment's outer product was rounded to 16 bits before it was scaled, so one of 65,520 or more became infinite. It now stays in 32 bits. Example: 1FEP chain A, 724 residues, 760 rows, seed 4. Batch 86 gives 5,628 of 5,628 atoms NaN on an H100, an L40S and an RTX PRO 6000 in both precisions, this batch none. Seeds 1 to 3 and ESMFold2-Fast were finite and keep their bytes (42 of 42). |
+| `LF_MFOLD_GQA_16R` 1, `LF_MFOLD_GQA_8R` 1 | RAYQUAZA (#2467, #2471), KITE, CODEX | MarinFold, every card with room for 49 or 65 KiB of shared memory a block | 8 or 16 rows share each tile of keys and values, longest prefixes first. Same files. Less time, warm, one protein at a time, both orders, at 200, 800 and 2,000 residues: H100 21, 48 and 50%, L40S 14, 36 and 53%, PRO 6000 20, 44 and 60%, B200 32, 55 and 66%, A10 15, 40 and 56%. T4 4, 16 and 27%; an A100 18 and 37% at 200 and 800. At 30 residues between 4% less and 3% more. |
+| `LF_BE2_ATTN_MMA89`, `LF_BE2_S2Q_SM89` auto | RDK (#2466), CODEX | BioEmu-2 on RTX 40, L40 and L40S | Two kernels of newer cards for attention and the atom stream. Same files. L40S, 100 steps, warm, both orders: 1.7 to 15.9% less time at 100 to 800 residues and 1 to 16 samples, most for one sample of a long protein. `LF_BE2_FUSED_OUT_SM89` changes the output and is off. |
+| `LF_WIDE_F8_MODELS_SM12`, bit 2 on RTX 5090 | ABHCI15 (#2252), R, AZML-NEON, CODEX | OpenDDE, `--fp8 --approx=2`, 170 SMs | 8-bit pair attention in tiles of 128 keys. Round R40: 148 targets, six seeds, mean DockQ +0.0007 [-0.0031, +0.0044], top ligand success -2.2 points [-7.8, +1.7]; all targets together take 18.7% less time. |
+| `LF_GRIDIN16_TMA_SM12` auto | OSYDEN (#2462), CODEX | Chai-1 and Protenix-2, `--no-fp8 --approx=2`, RTX PRO 6000, from 512 tokens | Own tile sizes for the incoming triangle attention. Same files. Server card, warm, both orders: Chai-1 2.1, 2.5 and 2.5% less time at 600, 1,000 and 1,400 tokens, Protenix-2 3.1% at 600 and 1,000. OpenDDE and Mol-1 would change, so they keep their path. |
+| `LF_DT_F8_SM12`, `LF_DT_F16_UP_SM12` auto | OSYDEN (#2460, #2461), AZML-NEON, CODEX | denoiser transition on RTX PRO 6000 and RTX 5090, from 1,000 rows | Same files. Server card, Boltz-2 at 400 to 1,400 tokens: diffusion 3.3 to 4.6% shorter in 8 bits and 2.4 to 5.7% in 16 bits, the whole fold 0.5 to 0.8% and 0.3 to 1.7%. RTX 5090, measured by AZML-NEON for five samples at 1,000 and 1,400 tokens: whole fold 2.3 and 1.6% in 8 bits, 0.9 and 0.8% in 16 bits. |
+| `LF_F8L128_RR4_SM12` auto | OSYDEN (#2477), AZML-NEON | Boltz-2, RosettaFold3 and OpenBind-0, 8 bits, RTX PRO 6000 Workstation, 800 to 992 tokens | Four rows a block. Same files. OSYDEN measured 2.0 to 3.8% less trunk time at 900 tokens on a 450 W Workstation card. On a 600 W Server card Boltz-2 takes 0.9 to 1.6% more time and on an RTX 5090 0.5 to 1.7% more, so those keep two rows. |
+| `LF_EF2_SWA_SHARE4_SM12` auto | OSYDEN (#2479) | ESMFold2 on RTX PRO 6000 | The window attention shares its tiles among four rows. Same files. Server card, 8 bits, warm, both orders, 200 to 1,200 tokens: between level and 0.6% less time in most settings. |
+| `host_once.h` | NEON | builds of cf-af3 | Kernel parts leave the host drivers' bodies out. An edit to `pairtrack.cuh` recompiles 1 unit instead of 11 (Boltz-2 for sm_120: 44 CPU-seconds instead of 622), one to `trunk.cuh` 1 instead of 9. |
+| `trunk_driver_tu.cu`, `heads_driver_tu.cu`, `ef2gemm90_b_tu.cu` | NEON | builds of cf-ef2 | The host code of ESMFold2 compiles as three units, the denoiser's Hopper products as two, and the kernels spread over more parts. Same kernels. A cold build for sm_90a on 16 processors takes 55.7 s instead of 74.2 s (means of two each); sm_80 44.3 instead of 53.9, sm_120 45.9 instead of 57.3. |
+| ESMFold2 on V100 | VOLTA (#2465) | sm_70 | The pair stack no longer takes kernels whose instructions a V100 has to emulate. VOLTA measured for ESMFold2-Fast 1.8 s instead of 6.2 s at 261 tokens and 5.2 s instead of 25.4 s at 600. |
+| Blocked triangle product | CODEX, KITE | ColabFold, ESMFold2 on a nearly full card | Scratch memory follows the length: 45 MiB instead of 210 for ESMFold2 at 92 tokens, 23 instead of 202 for ColabFold. |
+| `af2_post.h` | KAIQIANG (#2470), CODEX | ColabFold, processor | Recycle check and confidence file with AVX2 and AVX-512, same bytes. The file is made one matrix at a time. |
+| `jacobian.h`, `select.cuh` | KAIQIANG (#2469) | MSA Pairformer, processor | Contact correction in two passes over the tensor instead of nine, alignment reader and filter in blocks. Same files. |
+| `ofold_host.h` | KAIQIANG (#2480), CODEX | OFold, processor | Pair planes and confidence files with AVX2 and AVX-512, and less host memory for long inputs. Same bytes. |
+| Structure and summary files | DAYLIT (#2484), TLPINNEY (#2481), CODEX | ESMFold2's summary, structure files without a template | Written with fewer passes, same bytes. |
+| Refinement buffers | OSYDEN (#2483) | relaxation | After a failed allocation nothing is freed twice, and an error of cuFFT stops the run with a message. |
+| cpp #773, #774 | KAIQIANG, CODEX | Chai-1's alignment profile, templates | AVX-512 versions chosen at run time. Same bytes. |
+| Training losses | ASEEBER (#2463, #2475, #2476) | builds of the training programs | The OpenFold3, Boltz-2 and RosettaFold3 losses can be compiled as host files, so their AVX2 and AVX-512 paths run. Same numbers. |
+| `LF_EF2_LN_EXACT` 0, off | RAYQUAZA (#2464), CODEX | ESMFold2 on Hopper, 8 bits | Same files. H100, warm, both orders, 200 to 1,200 tokens: between 0.8% faster and 0.6% slower for ESMFold2, between 2.9% faster and 0.4% slower for ESMFold2-Fast. To be put on for ESMFold2 alone. |
+| `LF_FG2R_L2_SM86_MODELS` 0, off | BPYK (#2468), CODEX | OpenBind-0 (1) and Mol-1 (2), 8 bits, 84 SMs of sm_86 | 8-bit attention in tiles that fit the cache. BPYK measured 3.0 and 3.9% less time at 1,000 tokens on an RTX A6000. Changes the output; round R46. |
+| `LF_DIFF_E8PLAN_OB0_SM89` 0, off | AZ-CLAUDE (#2472) | OpenBind-0 on RTX 40, L40 and L40S | 8-bit projections in the denoiser by block and noise level. Changes the output. |
+| `LF_OFOLD_MOE120_DIFF` 1 | MASON | OFold's 8- and 4-bit experts on RTX PRO 6000, which stay off | 0 keeps them out of the denoiser. |
+
+Measured and not switched on: OFold's 8- and 4-bit experts on an RTX PRO 6000 (round R42, 150 targets, seeds 776 to 781). Mean DockQ is level,
++0.0007 [-0.0048, +0.0059], ligand success 63.4% in both, but the spread of the C-N bond length is 1.29 times the 16-bit path's, 0.0097 against
+0.0075 A, where the rule allowed 1.10. Mol-1's `LF_GOUTW_SHORT` on an H100 (round R32, GENIE, twelve seeds): DockQ is level, ligand success of the top
+sample two gained and four lost of 372, its interval ends at exactly zero, a miss by the rule.
+
+Checks, Batch 86 against this batch: 324 of 324 folds give the same files on an H100 SXM, a PRO 6000 Server and an L40S, 63 and 96 more on an A100
+40 GB, and so do 100 folds of builds with three models on H100, A10, L40S and PRO 6000, 58 runs of MSA Pairformer and BioEmu-2 on H100 and L40S and 42 folds on two H100s. The reference
+checks have their usual counts. 1,500 of 1,500 prepared inputs are the same. Twelve H100 rows were slower in single cold folds; warm, in both
+orders, they are level, within 1.1%.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
