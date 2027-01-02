@@ -655,6 +655,14 @@ static size_t runConfidenceParityTests(const TempDirGuard& tmpDir) {
   scenarios.push_back(makeScenario(rng, "multithread_matrix_260", 260, 3, false, false, true, true, true, true, false));
   scenarios.push_back(makeScenario(rng, "small_L1", 1, 1, false, false, true, true, false, true, false));
 
+  // Short inputs whose matrix outgrows the first buffer: the bytes written so far must survive (AVX-512 path).
+  for (int L : {2, 3, 7, 16, 17, 23}) {
+    ConfScenario c = makeScenario(rng, "short_constant_L" + std::to_string(L), L, 1, false, false, true, true, false, false, false);
+    std::fill(c.pae.begin(), c.pae.end(), 20.0f);
+    std::fill(c.contact.begin(), c.contact.end(), 0.5f);
+    scenarios.push_back(std::move(c));
+  }
+
   // Explicit signed-zero order tests for chain_pair_pae_min ([+0.0, -0.0] vs [-0.0, +0.0])
   {
     ConfScenario zPosFirst = makeScenario(rng, "zero_sign_pos_first", 35, 2, false, false, false, true, true, false, false);
