@@ -27,8 +27,9 @@
 #error "LF_MFOLD_FUSE_F32 must be 0 or 1"
 #endif
 
+// 8 or 16 rows share a tile of keys and values, the same output as one row a block. Faster on every card timed from 60 residues up.
 #ifndef LF_MFOLD_GQA_16R
-#define LF_MFOLD_GQA_16R 0
+#define LF_MFOLD_GQA_16R 1
 #endif
 #if LF_MFOLD_GQA_16R != 0 && LF_MFOLD_GQA_16R != 1
 #error "LF_MFOLD_GQA_16R must be 0 or 1"
