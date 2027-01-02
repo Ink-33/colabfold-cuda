@@ -462,7 +462,7 @@ attnGqa4EightRowsK(const float* __restrict__ qkv, const float* __restrict__ K, c
   const int limEff = r < rows ? lim : 0x7fffffff;
   const int warpMinLim = min(limEff, __shfl_xor_sync(0xffffffffu, limEff, 16));
 
-  extern __shared__ float smem[];
+  extern __shared__ __align__(16) float smem[];
   float* sK = smem;
   float* sV = sK + D * KSTR;
   float* sQ = sV + D * D;
@@ -763,7 +763,7 @@ attnGqa4SixteenRowsK(const float* __restrict__ qkv, const float* __restrict__ K,
   const int hwMinLim = min(r0 < rows ? lim0 : 0x7fffffff, r1 < rows ? lim1 : 0x7fffffff);
   const int warpMinLim = min(hwMinLim, __shfl_xor_sync(0xffffffffu, hwMinLim, 16));
 
-  extern __shared__ float smem[];
+  extern __shared__ __align__(16) float smem[];
   float* sK = smem;
   float* sV = sK + D * KSTR;
   float* sQ = sV + D * D;
@@ -1269,6 +1269,13 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
   float scale = 1.f / sqrtf((float)D);
   // One thread per component and full warps for the shuffle. Keep the original two warps for D <= 64.
   const unsigned qkThreads = D <= 64 ? 64u : 32u * blocks(D, 32);
+  // Shared memory opt-in is local to the current device. Check each selected kernel once per forward.
+#if LF_MFOLD_GQA_16R
+  bool gqa16Ready = false;
+#endif
+#if LF_MFOLD_GQA_8R
+  bool gqa8Ready = false;
+#endif
   for (int l = 0; l < c.layers; ++l) {
 #if LF_MFOLD_FUSE_F32
     if (l == 0) rmsNormK<<<rows, 256, 0, STREAM>>>(x, xn, blockW(l, "attnNorm"), rows, C, c.rmsEps);
@@ -1309,16 +1316,20 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
 #if LF_MFOLD_GQA_16R
       const size_t minRowHeads16 = LF_MFOLD_GQA_8R ? 6656u : 1024u;
       if (rowHeads >= minRowHeads16 && aligned16 && fitsSmem(ATTN_GQA16_SMEM)) {
-        static std::once_flag gqa16SmemOnce;
-        std::call_once(gqa16SmemOnce, [] { smemAttr(attnGqa4SixteenRowsK, ATTN_GQA16_SMEM); });
+        if (!gqa16Ready) {
+          smemAttr(attnGqa4SixteenRowsK, ATTN_GQA16_SMEM);
+          gqa16Ready = true;
+        }
         attnGqa4SixteenRowsK<<<dim3(c.kvHeads, blocks(rows, 16)), 128, ATTN_GQA16_SMEM, STREAM>>>(
             qkv, Kl, Vl, ctx, limit, own, rows, c.heads, qkvCols, c.kvHeads * D, scale);
       } else
 #endif
 #if LF_MFOLD_GQA_8R
       if (rowHeads >= 512u && aligned16 && fitsSmem(ATTN_GQA8_SMEM)) {
-        static std::once_flag gqa8SmemOnce;
-        std::call_once(gqa8SmemOnce, [] { smemAttr(attnGqa4EightRowsK, ATTN_GQA8_SMEM); });
+        if (!gqa8Ready) {
+          smemAttr(attnGqa4EightRowsK, ATTN_GQA8_SMEM);
+          gqa8Ready = true;
+        }
         attnGqa4EightRowsK<<<dim3(c.kvHeads, blocks(rows, 8)), 128, ATTN_GQA8_SMEM, STREAM>>>(
             qkv, Kl, Vl, ctx, limit, own, rows, c.heads, qkvCols, c.kvHeads * D, scale);
       } else
