@@ -1,7 +1,7 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
-#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+#if defined(__CUDA_ARCH__) && LF_KSHARD <= 0
 // Nothing for the device compiler: every kernel launched here stands in a part or in a *_tu.cu (LF_ZERO_PART, below).
 #else
 // ESMFold2 (esmfold2-fast-600m) in CUDA: ESM-C, the shim, the inputs embedder, the 24-block pair
@@ -58,6 +58,7 @@ static bool is_known_esmfold2_base(const std::string&) { return false; }
 static std::vector<std::string> walk_esmfold2_for_base(const std::string&, const std::map<std::string, std::vector<long long>>&) { return {}; }
 #endif
 #include "trunk.cuh"
+#if !defined(LF_EF2_TRUNK_HOST) || !LF_EF2_TRUNK_HOST
 #ifndef LF_EF2_ATOM_FUSED
 #define LF_EF2_ATOM_FUSED 1  // (Hopper: an atom block in three kernels where it was nine; --define=LF_EF2_ATOM_FUSED=0 for the nine)
 #endif
@@ -69,6 +70,7 @@ static std::vector<std::string> walk_esmfold2_for_base(const std::string&, const
 #include "msa.cuh"
 #include "sampler.cuh"
 #include "confidence.cuh"
+#if !defined(LF_EF2_HEADS_HOST) || !LF_EF2_HEADS_HOST
 #include "rescore.cuh"
 #include "../../af3/src/profile.cuh"
 #include "mgtrunk.cuh"      // (--gpus=N: the trunk across several GPUs)
@@ -1519,4 +1521,6 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // (!LF_EF2_HEADS_HOST)
+#endif  // (!LF_EF2_TRUNK_HOST)
 #endif  // (the device pass of the driver)

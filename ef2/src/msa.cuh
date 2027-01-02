@@ -11,6 +11,7 @@
 // each pass encodes its own row draw (msaDraw, pass) under one column mask a fold; within msaMaxDepth rows every
 // draw is the whole alignment and pass 0's encoding serves them all. Layout [row][token][channel] (af3's), which no einsum here minds.
 #pragma once
+#include "host_once.h"
 #include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 #include <map>
@@ -22,7 +23,7 @@ inline bool hasMsaEncoder() { return M.has("meta/msaBlocks") && M.meta("meta/msa
 // the one-hot: "bias-free MSAEncoder.embed requires zeroed padding"), plus the projected s_inputs
 __global__ void msaEmbedEf2K(const int* rows, const float* del, const float* mask, const float* E, const float* fromInputs,
                              float* m, size_t count, int T, int C)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count * C) return;
@@ -38,7 +39,7 @@ __global__ void msaEmbedEf2K(const int* rows, const float* del, const float* mas
 #endif
 // x [rows][a | b] (2H) times the row's mask, split into a [rows][H] and b [rows][H]
 __global__ void opmSplitK(const float* x, const float* mask, float* a, float* b, size_t rows, int Hh)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * Hh) return;
@@ -53,7 +54,7 @@ __global__ void opmSplitK(const float* x, const float* mask, float* a, float* b,
 // more than the whole encoder saves; its f16-in, f32-out kernels are already resident)
 __global__ void opmSplitFHV(const float* __restrict__ x, const float* __restrict__ mask,
                             half* __restrict__ a, half* __restrict__ b, size_t rows, int Hh)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   const unsigned H4 = (unsigned)Hh >> 2;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -72,7 +73,7 @@ __global__ void opmSplitFHV(const float* __restrict__ x, const float* __restrict
 #endif
 // P [(i, c)][(j, e)] -> Pp [(i, j)][(c, e)]
 __global__ void opmPermuteEf2K(const float* P, float* Pp, int bi, int T, int Hh)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * Hh * Hh) return;
@@ -84,7 +85,7 @@ __global__ void opmPermuteEf2K(const float* P, float* Pp, int bi, int T, int Hh)
 #endif
 // ...into f16 (the default path's output projection reads it as f16 operands: half the bytes written)
 __global__ void opmPermuteEf2VH(const float* __restrict__ P, half* __restrict__ Pp, int bi, int T, int Hh)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   const unsigned H4 = (unsigned)Hh >> 2;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -99,7 +100,7 @@ __global__ void opmPermuteEf2VH(const float* __restrict__ P, half* __restrict__ 
 #endif
 // pair[(i0 + i) j] += (X * scale + b) / max(count, 1)
 __global__ void opmAddClampedK(float* pair, const float* X, const float* b, const float* count, int i0, int bi, int T, int C, float scale = 1.f)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * C) return;
@@ -112,7 +113,7 @@ __global__ void opmAddClampedK(float* pair, const float* X, const float* b, cons
 #endif
 __global__ void opmAddClampedV(float* __restrict__ pair, const float* __restrict__ X, const float* __restrict__ b,
                                const float* __restrict__ count, int i0, int bi, int T, int C, float scale)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   const unsigned C4 = (unsigned)C >> 2;
   const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -136,8 +137,10 @@ __global__ void opmAddClampedV(float* __restrict__ pair, const float* __restrict
 // the MSA encoder's outer product and pair-weighted averaging on f16 operands (16-bit rows, f32 sums) on the default path;
 // --f32 keeps them float32 throughout (the GH200 branch's fe3907de: ef2.1 trunk -6.9% on an H100 PCIe). Off: --define=LF_EF2_MSA16=0
 inline bool msaUseF16() { return FAST && LF_EF2_MSA16; }
-inline void msaOuterProductMean(float* pair, const float* m, const float* mask, int S, int T, int Cm, int C,
-                                const std::string& Bn) {
+LF_ONCE_EF2H void msaOuterProductMean(float* pair, const float* m, const float* mask, int S, int T, int Cm, int C,
+                                const std::string& Bn)
+#if LF_BODY_EF2H
+{
   const int Hh = (int)M.meta("meta/opmHidden");
   size_t rows = (size_t)S * T;
   size_t per = (size_t)T * (2 * Hh * Hh + C) * 4;                  // a query row's outer products and its update
@@ -193,10 +196,13 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
     opmAddClampedK<<<blocks((size_t)bi * T * C), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C);
   }
 }
+#else
+;
+#endif
 // w[h][i][j] = softmax over j of flat[(i j)][h] (every token is real: no mask)
 // (Tr: the rows i held - a share of them on several GPUs, flat and w those rows alone; 0 for all T)
 __global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int Tr = 0)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   const int Rn = Tr ? Tr : T;
   size_t rowId = blockIdx.x; int h = (int)(rowId / Rn), i = (int)(rowId % Rn);
@@ -234,7 +240,7 @@ __global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int T
 template <int K>
 __global__ void __launch_bounds__(128)
 pwaSoftmaxHK(const float* flat, half* wh, int T, int Tp, int heads)
-#if LF_OWN(0)
+#if LF_OWN2(0, 7)
 {
   size_t rowId = blockIdx.x; int h = (int)(rowId / T), i = (int)(rowId % T);
   half* out = wh + rowId * Tp;
@@ -288,7 +294,7 @@ inline bool pwaSoftmaxH(const float* flat, half* wh, int T, int Tp, int heads) {
 // v [s][j][h d + e] -> [h][j][s][e]
 template <class TI, class TO>
 __global__ void pwaToHeadsK(const TI* v, TO* out, int S, int T, int heads, int d)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * T * heads * d) return;
@@ -305,7 +311,7 @@ __device__ __forceinline__ void pwaPut(float* p, float v) { *p = v; }
 __device__ __forceinline__ void pwaPut(half* p, float v) { *p = __float2half(v); }
 template <class TV>
 __global__ void pwaFromHeadsK(const TV* o, const TV* gate, TV* out, int S, int T, int heads, int d)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * T * heads * d) return;
@@ -318,7 +324,7 @@ __global__ void pwaFromHeadsK(const TV* o, const TV* gate, TV* out, int S, int T
 #endif
 // Vectorized f16 pwaToHeads (16B/thread, d % 8 == 0, pads j in [T, Tp) with 0 for aligned batched GEMM)
 __global__ void pwaToHeadsHV(const float* __restrict__ v, half* __restrict__ out, int S, int T, int Tp, int heads, int d)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   const unsigned d8 = (unsigned)d >> 3;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -341,7 +347,7 @@ __global__ void pwaToHeadsHV(const float* __restrict__ v, half* __restrict__ out
 // Vectorized f16 pwaFromHeads (16B/thread, d % 8 == 0): o[h][i][s][e] * sigmoid(gate[s][i][h*d+e]) -> out[s][i][h*d+e]
 __global__ void pwaFromHeadsHV(const float* __restrict__ o, const float* __restrict__ gate, half* __restrict__ out,
                                int S, int T, int heads, int d)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   const unsigned d8 = (unsigned)d >> 3, wd8 = (unsigned)heads * d8;
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -365,7 +371,9 @@ __global__ void pwaFromHeadsHV(const float* __restrict__ o, const float* __restr
 ;
 #endif
 __global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t rowsN);
-inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn) {
+LF_ONCE_EF2H void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn)
+#if LF_BODY_EF2H
+{
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
   size_t rows = (size_t)S * T, P = (size_t)T * T;
   if (msaUseF16() && (d & 7) == 0) {
@@ -438,6 +446,9 @@ inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, 
     gemm(v, F(Bn + "output"), m + (size_t)s0 * T * Cm, cr, Wd, Cm, 1.f);
   }
 }
+#else
+;
+#endif
 
 // MSA Pairformer's --fast uses msaPairWeightedAveragingFast. ESMFold2 can use msa16::encode
 // with bf16 rows. Its fallback above can still use f16 when msaUseF16() and d is divisible by 8.
@@ -447,7 +458,7 @@ inline void msaPairWeightedAveraging(float* m, const float* pair, int S, int T, 
 // [heads][T][T] f32 -> [heads][T][Tp] f16, the rows padded to a multiple of 8 with zeros: at an odd T (1,023) the
 // per-head GEMM's leading dimension took cuBLAS onto an unaligned sm_75 kernel, 571 of 1,175 ms (2,048 x 1,023)
 __global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t rowsN)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rowsN * Tp) return;
@@ -476,7 +487,7 @@ __device__ __forceinline__ int phB(int r, int c) { return r * PH_KT + ((((c >> 3
 template <int D = 32, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, int ldv, const half* __restrict__ wh,
                                                    half* __restrict__ out, int S, int T, int Tp, int Wd)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
   constexpr int SQ = PH_BM / D, D8 = D / 8;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -604,8 +615,10 @@ __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, 
 #endif
 // B: variants side by side - m [B][S][T][Cm], pair [B][T][T][C] (MSA Pairformer's batched passes); the LayerNorm runs over
 // every variant's rows at once, the pair side and the per-head sums a variant at a time
-inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn,
-                                         bool pair16 = false, int B = 1) {
+LF_ONCE_EF2H void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn,
+                                         bool pair16 = false, int B = 1)
+#if LF_BODY_EF2H
+{
   if (pair16 && C != 256) { fprintf(stderr, "a bf16 pair's pair-weighted averaging is 256 channels\n"); lfExit(1); }
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
   size_t rows = (size_t)S * T, P = (size_t)T * T;
@@ -656,9 +669,12 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
     }
   }
 }
+#else
+;
+#endif
 
 // --msa-draw=slot|native: how a drawn row's all-gap chain segments are treated (msaEncode)
-static std::string EF2_MSA_DRAW = "slot";
+inline std::string EF2_MSA_DRAW = "slot";
 inline int msaDrawFlag(const char* f) {   // consumed, unknown, invalid - samplerFlag's convention
   if (strncmp(f, "--msa-draw=", 11)) return 0;
   std::string v = f + 11;
@@ -681,7 +697,9 @@ inline uint64_t msaPassSeed(uint64_t seed, int pass) { return seed ^ 0x4d5341ull
 // the pass's rows of the alignment as the encoder reads them: the row draw, the slot fill and the column mask
 struct MsaDraw { int S; std::vector<int> rows; std::vector<float> del, mask; };
 // (wantMask false: the column mask left out - it is the fold's, so a caller that holds it from an earlier pass need not)
-inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int depthLimit = 0, float maskRate = -1, bool wantMask = true) {
+LF_ONCE_EF2H MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int depthLimit = 0, float maskRate = -1, bool wantMask = true)
+#if LF_BODY_EF2H
+{
   const int depth = (int)M.meta("meta/msa_depth");
   const int maxDepth = depthLimit ? depthLimit : (int)M.meta("meta/msaMaxDepth");
   const float rate = deterministic ? 0.f : (maskRate >= 0 ? maskRate : (float)M.meta("meta/msaColumnMaskRate"));
@@ -733,9 +751,14 @@ inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass, int d
   }
   return { S, std::move(rows), std::move(del), std::move(mask) };
 }
+#else
+;
+#endif
 #include "msa16.cuh"
-inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false,
-                      int pass = 0, int depthLimit = 0, float maskRate = -1) {
+LF_ONCE_EF2H void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false,
+                      int pass = 0, int depthLimit = 0, float maskRate = -1)
+#if LF_BODY_EF2H
+{
   const int Cm = (int)M.meta("meta/msaChannels");
   MsaDraw dr = msaDraw(T, seed, deterministic, pass, depthLimit, maskRate);
   const int S = dr.S; const std::vector<int>& rows = dr.rows; const std::vector<float>& del = dr.del; const std::vector<float>& mask = dr.mask;
@@ -770,6 +793,9 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   }
   releaseScratch({ "msa.", "msak.", "msah." });
 }
+#else
+;
+#endif
 // The same encoder for a fold whose passes each draw their own rows, with the pair bf16 from z_init to the recycle (LF_EF2_ZI16; ef2.cu).
 // What every pass shares is made once: z_init before the encoder (`base`), the column mask, its pair counts, the inputs' projection. The
 // first outer product reads `base` and writes `pair`. A pass's rows go up from page-locked memory on a stream of their own while
@@ -796,7 +822,9 @@ struct Passes {
     }
   }
 };
-inline void encodePass(Passes& st, const B16* base, B16* pair, const float* sInputs, int T, int C, int Si, uint64_t seed, int pass, int depthLimit, float maskRate) {
+LF_ONCE_EF2H void encodePass(Passes& st, const B16* base, B16* pair, const float* sInputs, int T, int C, int Si, uint64_t seed, int pass, int depthLimit, float maskRate)
+#if LF_BODY_EF2H
+{
   const int Cm = (int)M.meta("meta/msaChannels");
   const MsaDraw dr = msaDraw(T, seed, false, pass, depthLimit, maskRate, !st.ready);
   const size_t R = (size_t)dr.S * T, P = (size_t)T * T;
@@ -831,4 +859,7 @@ inline void encodePass(Passes& st, const B16* base, B16* pair, const float* sInp
   encodeBlocks(base, pair, m, st.mask, st.count, st.pmask, dr.S, T, Cm, C);
   if (shortPair(P, C)) releaseScratch({ "msa.", "msak.", "msah." }); else releaseScratchStream({ "msa.", "msak.", "msah." });
 }
+#else
+;
+#endif
 }  // namespace msa16

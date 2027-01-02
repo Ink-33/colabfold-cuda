@@ -12,6 +12,7 @@
 //   out = (ctx * live * sigmoid(input @ attnGate)) @ attnOut
 //   Every rms is affine-free with torch's eps (float32 epsilon, 1.19e-7).
 #pragma once
+#include "host_once.h"
 #include "../../af3/src/kshard.h"
 #include "ops.cuh"
 
@@ -854,10 +855,12 @@ struct AtomCtx { int A, C, heads, hidden; const float* mask; const float* cosT; 
 #else
 #define LF_AFFN_PLAN
 #endif
-inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::string& B, int halfWindow,
+LF_ONCE_EF2H void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::string& B, int halfWindow,
                      const float* preMod = nullptr, const float* preSilu = nullptr,
                      const float* prevMod = nullptr, bool fuseOut = false, bool zeroCtx = true, bool modHalf = false, int S = 1
-                     LF_AFFN_PLAN) {
+                     LF_AFFN_PLAN)
+#if LF_BODY_EF2H
+{
   const size_t A1 = a.A, A = (size_t)S * A1; int C = a.C;
   const int A0 = S > 1 ? (int)A1 : 0;
   size_t acVec = (C & 3) == 0 ? A * (size_t)(C >> 2) : A * C;
@@ -1038,10 +1041,15 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
   gemm(g, F(B + "ffnDown"), att, A, a.hidden, C);
   if (!fuseOut) gatedAddK<<<blocks(acVec), 256, 0, STREAM>>>(x, mod, att, (int)A, C, 5, A0);
 }
+#else
+;
+#endif
 #undef LF_AFFN_PLAN
 
-inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::string& prefix, int blocksN, int halfWindow,
-                     const float* preModStack = nullptr, bool modHalf = false, int S = 1) {
+LF_ONCE_EF2H void swaStack(const AtomCtx& a, float* x, const float* cond, const std::string& prefix, int blocksN, int halfWindow,
+                     const float* preModStack = nullptr, bool modHalf = false, int S = 1)
+#if LF_BODY_EF2H
+{
   const float* sc = nullptr;
   if (!preModStack && blocksN > 0) {
     size_t A = a.A; int C = a.C;
@@ -1085,6 +1093,9 @@ inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::s
 #endif
   }
 }
+#else
+;
+#endif
 
 __global__ void reluK(float* __restrict__ x, size_t n)
 #if LF_OWN(0)
@@ -1204,7 +1215,9 @@ __global__ void tailInputsK(const float* aatype, const float* profile, const flo
 
 // the atom side of an input, built once: features -> c0, the rope table, ranks
 struct Atoms { AtomCtx ctx; float* c0; };
-inline Atoms prepareAtoms(int A, const std::string& prefix) {
+LF_ONCE_EF2H Atoms prepareAtoms(int A, const std::string& prefix)
+#if LF_BODY_EF2H
+{
   Atoms at{};
   int C = (int)M.meta("meta/atomChannels");
   at.ctx.A = A; at.ctx.C = C; at.ctx.heads = (int)M.meta("meta/atomHeads");
@@ -1235,6 +1248,9 @@ inline Atoms prepareAtoms(int A, const std::string& prefix) {
   layerNorm(at.c0, at.c0, A, C, F(prefix + "/norm/scale"), F(prefix + "/norm/offset"));
   return at;
 }
+#else
+;
+#endif
 
 inline void freeAtoms(Atoms& at) {
   CK(cudaStreamSynchronize(STREAM));
@@ -1250,7 +1266,9 @@ inline void freeAtoms(Atoms& at) {
 // natively against the crystals, neither reading wins everywhere: 6MRR 0.92 A windowed against 1.59
 // dense (five seeds), 1QYS 0.89 against 0.94, 5CAJ 2.10 against 1.86 (three)
 inline int INPUTS_HALF_WINDOW = 64;
-inline void inputsEmbedder(int T, int A, float* sInputs, int sWidth, bool check = false) {
+LF_ONCE_EF2H void inputsEmbedder(int T, int A, float* sInputs, int sWidth, bool check = false)
+#if LF_BODY_EF2H
+{
   Atoms at = prepareAtoms(A, "atom");
   if (check) checkOracle("atom norm (c0)", at.c0, (size_t)A * at.ctx.C, "o/atom/norm");
   int C = at.ctx.C, Ct = (int)dimOf("f/atom/toToken", 1), K = (int)M.meta("meta/classes");
@@ -1275,3 +1293,6 @@ inline void inputsEmbedder(int T, int A, float* sInputs, int sWidth, bool check 
                                                                  T, Ct, K, sWidth);
   freeAtoms(at);
 }
+#else
+;
+#endif

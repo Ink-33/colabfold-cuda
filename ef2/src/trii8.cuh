@@ -41,7 +41,7 @@ __global__ void __launch_bounds__(32 * WARPS, C <= 256 ? 4 : C <= 384 ? 3 : 2)  
 triInI8K(const float* __restrict__ pair, const float* __restrict__ mask, const float* __restrict__ lnScale,
          const float* __restrict__ lnOffset, const unsigned char* __restrict__ Wq, TA* __restrict__ a, TA* __restrict__ b,
          half* __restrict__ t2, int n, int np, size_t cs, RectMap rm, int K = C)
-#if LF_OWN(4)
+#if LF_OWN2(4, 7)
 {
   // (int8Asked(); the e4m3 planes also under pairtrack.cuh's adaInt8Eligible(): an RTX 40 or L40S)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890

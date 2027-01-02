@@ -73,6 +73,9 @@ namespace dgemm90 {
 #else
 #define LF_DG90_PART(n) 1
 #endif
+#ifndef LF_DG90_SPLIT_ZYOUT
+#define LF_DG90_SPLIT_ZYOUT 0
+#endif
 struct Fp8P {
   CUtensorMap tmX, tmW, tmOut;
   int M, K;
@@ -7125,10 +7128,41 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
 #ifndef LF_OUT_ONE_WAVE
 #define LF_OUT_ONE_WAVE 1      // (96-column output tiles where they make one wave: WARP's f16ZeroY1WgN96K and 2WgN96K, here with f32 sums)
 #endif
+#if LF_DG90_SPLIT_ZYOUT == 1
+bool launchF16ZeroY192OutGo96(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms);
+void launchF16ZeroY192OutZy(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms);
+#endif
+#if LF_DG90_SPLIT_ZYOUT == 2
+bool launchF16ZeroY192OutGo96(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms) {
+  if (LF_OUT_ONE_WAVE && alpha == 1.f && N == 768 && (K == 768 || K == 1536) && (((uintptr_t)out & 15) == 0)) {
+    auto go96 = [&](auto nwTag, auto stTag) {
+      constexpr int NW = decltype(nwTag)::value, ST = decltype(stTag)::value;
+#if LF_DG90_EF2_ONLY
+      if (hacc) {
+        if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, true>(x, wKMajor, out, M, N, K, 1.f);
+        else { fprintf(stderr, "cf-ef2: unexpected hacc=1 K=%d in go96. Rebuild with --define=LF_EF2_ONLY=0\n", K); exit(1); }
+      } else {
+        if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, false>(x, wKMajor, out, M, N, K, 1.f);
+        else launchF16ZeroYTile<NW, 96, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f);
+      }
+#else
+      if (hacc) { if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, true>(x, wKMajor, out, M, N, K, 1.f);  else launchF16ZeroYTile<NW, 96, ST, 1536, false, true>(x, wKMajor, out, M, N, K, 1.f); }
+      else      { if (K == 768) launchF16ZeroYTile<NW, 96, ST, 768, false, false>(x, wKMajor, out, M, N, K, 1.f); else launchF16ZeroYTile<NW, 96, ST, 1536, false, false>(x, wKMajor, out, M, N, K, 1.f); }
+#endif
+    };
+    if ((M + 63) / 64 * 8 <= sms)                { go96(std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}); return true; }
+    if (M > (LF_DG16_OUTDOWN_GAPS ? 1368 : 1536) && (M + 127) / 128 * 8 <= sms)  { go96(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}); return true; }
+  }
+  return false;
+}
+#endif
 #if LF_DG90_PART(1)
 DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int exact1wMask = 31;
+#if LF_DG90_SPLIT_ZYOUT == 1
+  if (launchF16ZeroY192OutGo96(x, wKMajor, out, M, N, K, alpha, hacc, sms)) return;
+#else
   // 96-column tiles where eight of them a row of blocks still make one wave (132 SMs: to 1,024 rows by 64, 2,048 by 128)
   if (LF_OUT_ONE_WAVE && alpha == 1.f && N == 768 && (K == 768 || K == 1536) && (((uintptr_t)out & 15) == 0)) {
     auto go96 = [&](auto nwTag, auto stTag) {
@@ -7149,6 +7183,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
     if ((M + 63) / 64 * 8 <= sms)                { go96(std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{}); return; }
     if (M > (LF_DG16_OUTDOWN_GAPS ? 1368 : 1536) && (M + 127) / 128 * 8 <= sms)  { go96(std::integral_constant<int, 2>{}, std::integral_constant<int, 6>{}); return; }
   }
+#endif
   if (exact1wMask && alpha == 1.f && N == 768 && (K == 768 || K == 1536)) {
     if (LF_DG_EXACT1W_132 && sms >= 128) {
       if ((exact1wMask & 4) && M > 2816 && M <= 3168 && ((M + 143) / 144) * 6 <= sms) {
@@ -7188,6 +7223,15 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
       }
     }
   }
+#if LF_DG90_SPLIT_ZYOUT == 1
+  launchF16ZeroY192OutZy(x, wKMajor, out, M, N, K, alpha, hacc, sms);
+}
+#endif
+#endif
+#if (LF_DG90_PART(1) && LF_DG90_SPLIT_ZYOUT == 0) || LF_DG90_SPLIT_ZYOUT == 2
+#if LF_DG90_SPLIT_ZYOUT == 2
+void launchF16ZeroY192OutZy(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, int sms) {
+#endif
   static const bool out1w = true;
   if (out1w && N == 768 && (K == 768 || K == 1536)) {
     const int m64 = (M + 63) / 64, m128 = (M + 127) / 128, m192 = (M + 191) / 192;

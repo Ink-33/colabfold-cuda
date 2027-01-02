@@ -8,6 +8,7 @@
 //   pLDDT per atom = E[bin] over [0, 1] of LN(single[token]) @ plddtWeight[slot in token]
 //   PAE = E[bin] over [0, 32] of z @ pae;  pTM / ipTM from the PAE logits (d0 from the live token count)
 #pragma once
+#include "host_once.h"
 #include "../../af3/src/kshard.h"
 #include "trunk.cuh"
 #include "pae_min.cuh"
@@ -649,9 +650,11 @@ struct SharedConfPair {
 };
 
 // consume: the trunk's z is read by nothing after this call - on a card short of room the head then works in it
-inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float* sInputs, int Si, const float* xDevice,
+LF_ONCE_EF2H Confidence confidenceHead(int T, int A, const float* zTrunk, const float* sInputs, int Si, const float* xDevice,
                                  bool check, bool consume = false, __nv_bfloat16* z16Kept = nullptr, bool pairScores = false,
-                                 bool keepPair = false, SharedConfPair* shared = nullptr) {
+                                 bool keepPair = false, SharedConfPair* shared = nullptr)
+#if LF_BODY_EF2H
+{
   // keepPair (--samples, ef2.cu): the EF2_Z16 trunk pair (z16Kept or PARK_HOST) is left as it came, for the next sample's
   // call - the head's stack built beside it rather than over it, and its residual rebuilt from it a chunk at a time when
   // it is added back rather than stored (the same kernels on the same chunks: the same bits)
@@ -1057,6 +1060,9 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   if (ownedZ) { CK(cudaFree(ownedZ)); ownedZ = nullptr; }
   return out;
 }
+#else
+;
+#endif
 
 // AlphaFold 3's confidence files beside the PDB, in af3's layout (its sampler.cuh) so one reader
 // takes all three ports: <stem>_confidences.json - the expected PAE, token_plddts (the head's own pooling
@@ -1068,8 +1074,10 @@ inline std::string confidenceStem(const std::string& pdb) {
 }
 // contacts: matrixText2's pieces, one text for every sample. paeFrom: a sample's --out already written with these confidences,
 // whose _confidences.json (it names no file) is copied rather than formatted again
-inline void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<std::string>& contacts,
-                             const OutputFeatures& ft, const std::string& paeFrom = "", bool detail = true) {
+LF_ONCE_EF2H void writeConfidences(const std::string& pdb, int T, const Confidence& conf, const std::vector<std::string>& contacts,
+                             const OutputFeatures& ft, const std::string& paeFrom = "", bool detail = true)
+#if LF_BODY_EF2H
+{
   // Use the same missing-value convention for the individual scores and the per-chain lists.
   auto num = [](FILE* g, double v, int digits = 4) {
     if (std::isfinite(v)) fprintf(g, "%.*f", digits, v);
@@ -1183,3 +1191,6 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   fputs("}\n", f);
   closeOut(f, stem + "_summary_confidences.json");
 }
+#else
+;
+#endif

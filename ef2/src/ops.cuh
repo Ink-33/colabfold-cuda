@@ -261,7 +261,7 @@ __global__ void __launch_bounds__(256, 2)
 layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __restrict__ y2, size_t rows,
                   const float* __restrict__ scale1, const float* __restrict__ offset1,
                   const float* __restrict__ scale2, const float* __restrict__ offset2, float eps)
-#if LF_OWN(0)
+#if LF_OWN2(0, 7)
 {
   constexpr int C = MAX_K * 32;
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -353,7 +353,7 @@ __device__ __forceinline__ void layerNormWideStore(TY* yr, int c, float a, float
 template <int V, class TY>
 __global__ void __launch_bounds__(128) layerNormWideK(const float* x, TY* y, int ldx, int ldy,
                                                       const float* __restrict__ scale, const float* __restrict__ offset, float eps)
-#if LF_OWN2(1, 6)
+#if LF_OWN2(1, 8)
 {
   __shared__ float red[8];
   float v[V][4], mean, inv;

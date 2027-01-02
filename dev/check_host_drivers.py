@@ -19,6 +19,8 @@ DRIVERS.add("af3/src/pair_driver_tu.cu")
 DRIVERS.add("af3/src/heads_driver_tu.cu")
 DRIVERS.add("af3/src/diffusion_driver_tu.cu")
 DRIVERS.add("af2/src/evoformer_driver_tu.cu")
+DRIVERS.add("ef2/src/trunk_driver_tu.cu")
+DRIVERS.add("ef2/src/heads_driver_tu.cu")
 # Blank literals before looking for markers or counting brackets. Keep digit separators in numbers.
 LITERAL = re.compile(r'//[^\n]*|/\*.*?\*/|R"([^\s()\\]{0,16})\(.*?\)\1"|'
                      r'"(?:[^"\\\n]|\\.)*"|'

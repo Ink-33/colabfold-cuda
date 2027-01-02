@@ -580,7 +580,7 @@ __device__ __forceinline__ uint2 xpose4x4_u16(uint32_t p0, uint32_t p1, uint32_t
 template <int NW, int BN, int ST, int CTA_SM>
 __global__ void __launch_bounds__(128 * NW, CTA_SM)
 upSwiglu90K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 64 * NW, BK = 128, PARTS = BN == 96 ? 3 : 2, HALF = BN / PARTS;
@@ -723,7 +723,7 @@ struct PParams {
 template <int BN, int ST>
 __global__ void __launch_bounds__(256, 2)
 upSwigluPers1K(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   PDL_TRIGGER();
@@ -870,7 +870,7 @@ upSwigluPers1K(const __grid_constant__ PParams p)
 template <int BN, int ST, bool HACC = false, int SP24 = 0>
 __global__ void __launch_bounds__(256, 2)
 upSwigluF16Pers1K(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   PDL_TRIGGER();
@@ -1070,7 +1070,7 @@ upSwigluF16Pers1K(const __grid_constant__ PParams p)
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
 upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 64, HALF = 128;
@@ -1243,7 +1243,7 @@ upSwigluF16_192x256WsPersistK(const __grid_constant__ PParams p)
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
 upSwigluF16_128x256WsPersistK(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 64, HALF = 128;
@@ -1438,7 +1438,7 @@ __device__ __forceinline__ void stepExactCtF16H(uint32_t (&acc)[BM / 4], uint32_
 template <int NW, int BM, int ST>
 __global__ void __launch_bounds__(128 * NW, 1)
 upSwigluF16ExactCtK(const __grid_constant__ ExactCtParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 64 * NW, BK = 64, WB = BW * BK * 2, XB = BM * BK * 2, SB = WB + XB, nch = 768 / BK;
@@ -2192,7 +2192,7 @@ upSwigluF16CtK(const __grid_constant__ CtParams p)
 template <int KFIX = 0>
 __global__ void __launch_bounds__(384, 1)
 upSwigluE8CtK(const __grid_constant__ CtParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int NW = 3, BM = 192, ST = 4, BW = 64 * NW, BK = 128;
@@ -2294,7 +2294,7 @@ upSwigluE8CtK(const __grid_constant__ CtParams p)
 template <int KFIX = 0, int BM_ = 192>
 __global__ void __launch_bounds__(BM_ * 2, 1)
 upSwigluE8ZeroYK(const __grid_constant__ CtParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = BM_, BN = 192, BK = 128, ST = 4;
@@ -2413,7 +2413,7 @@ upSwigluE8ZeroYK(const __grid_constant__ CtParams p)
 template <int KFIX = 0, bool PP = false>
 __global__ void __launch_bounds__(512, 1)
 upSwigluE8ZeroYPersistK(const __grid_constant__ CtParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 128, ST = 4;
@@ -2800,7 +2800,7 @@ upSwigluE8WResK(const __grid_constant__ CtParams p)
 template <int KFIX = 768, bool PP = true>
 __global__ void __launch_bounds__(384, 1)
 upSwigluE8_192x256WsPersistK(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 128, ST = 4, NCH = KFIX >> 7;
@@ -3015,7 +3015,7 @@ upSwigluE8_192x256WsPersistK(const __grid_constant__ PParams p)
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
 upSwigluE8_192x256X6K(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 128, NCH = 6, ST_B = 2;
@@ -3147,7 +3147,7 @@ upSwigluE8_192x256X6K(const __grid_constant__ PParams p)
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
 upSwigluE8_128x256WsPersistK(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 128, ST = 4, HALF = 128, NCH = KFIX >> 7;
@@ -3311,7 +3311,7 @@ upSwigluE8_128x256WsPersistK(const __grid_constant__ PParams p)
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
 upSwigluE8_128x256X6K(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 128, BN = 256, BK = 128, ST = 4, HALF = 128, NCH = KFIX >> 7;
@@ -3744,7 +3744,7 @@ UPSW_IMPL void run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, i
 template <int KFIX = 768>
 __global__ void __launch_bounds__(384, 1)
 upSwigluE8_3_192x192WsPersistK(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 128, ST = 4, HALF = 64, NCH = KFIX >> 7;
@@ -3901,7 +3901,7 @@ upSwigluE8_3_192x192WsPersistK(const __grid_constant__ PParams p)
 template <int KFIX = 768, bool HACC = false>
 __global__ void __launch_bounds__(384, 1)
 upSwigluF16_3_192x192WsPersistK(const __grid_constant__ PParams p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 192, BK = 64, ST = 4, HALF = 64, NCH = KFIX >> 6;
@@ -4224,7 +4224,7 @@ struct UpStrip16P {
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
 upSwigluF16_Strip192_128WsPersistK(const __grid_constant__ UpStrip16P p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BN = 256, BK = 64, HALF = 128;
@@ -4448,7 +4448,7 @@ struct UpHybP {
 template <int ST, int KFIX = 768>
 __global__ void __launch_bounds__(512, 1)
 upSwigluF16_Hyb192_256WsPersistK(const __grid_constant__ UpHybP p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 8)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BM = 192, BK = 64, AB = BM * BK * 2, BB256 = 256 * BK * 2, BB192 = 192 * BK * 2;

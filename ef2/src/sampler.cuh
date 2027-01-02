@@ -10,6 +10,7 @@
 // The draws are this port's own (a seeded mt19937), so a fold is a different sample from the
 // reference's; the denoiser is held to the reference's own recorded inputs instead.
 #pragma once
+#include "host_once.h"
 #include "../../af3/src/kshard.h"
 #include "../../af3/src/pdb_template_index.h"
 #include <cfenv>
@@ -140,7 +141,9 @@ struct SampleGraphGuard {
 };
 
 inline std::function<void(const float*, int, int)> FRAME_HOOK;
-inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, uint64_t seed, int* stepsRun = nullptr) {
+LF_ONCE_EF2H std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, uint64_t seed, int* stepsRun = nullptr)
+#if LF_BODY_EF2H
+{
   int A = d.A;
   std::mt19937_64 rng(seed);
   std::normal_distribution<double> N(0, 1);
@@ -225,6 +228,9 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
   if (stepsRun) *stepsRun = steps;
   return x;
 }
+#else
+;
+#endif
 
 // K samples of one trunk, walked together (the A100 branch's 8da4e456): a step's conditioning once (it reads the noise
 // level alone), then each sample's own denoiser body on a stream of its own (its own cuBLAS handle, its scratch named
@@ -254,8 +260,10 @@ inline SampleLane& sampleLane(int k) {
   if (k == 0) { lanes[0].s = STREAM; lanes[0].h = H; }
   return lanes[k];
 }
-inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds,
-                                                  int* stepsRun = nullptr) {
+LF_ONCE_EF2H std::vector<std::vector<float>> sampleMany(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds,
+                                                  int* stepsRun = nullptr)
+#if LF_BODY_EF2H
+{
   const int K = (int)seeds.size(), A = d.A;
   std::vector<double> sched = noiseSchedule(s, d.sigma);
   const int steps = (int)sched.size() - 1;
@@ -466,6 +474,9 @@ inline std::vector<std::vector<float>> sampleMany(const Denoiser& d, const Sampl
   for (auto& v : w) out.push_back(std::move(v.x));
   return out;
 }
+#else
+;
+#endif
 
 
 
@@ -528,7 +539,9 @@ struct SampleNoisePages {
   }
 };
 
-inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds, int* stepsRun = nullptr, bool allowDn8 = true) {
+LF_ONCE_EF2H std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const SamplerSettings& s, const std::vector<uint64_t>& seeds, int* stepsRun = nullptr, bool allowDn8 = true)
+#if LF_BODY_EF2H
+{
   const int S = (int)seeds.size();
   if (!S) return {};
   if (S > 5) {            // (the attention kernels take five rows of samples at most)
@@ -736,6 +749,9 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
     return out;
   }
 }
+#else
+;
+#endif
 struct Ef2PdbTemplateSlot {
   size_t offset;
   int64_t atom;
@@ -747,7 +763,9 @@ struct Ef2PdbTemplate {
   bool loaded = false;
 };
 
-inline bool tryLoadEf2PdbTemplate(const std::string& templatePath, Ef2PdbTemplate& t, std::string& err) {
+LF_ONCE_EF2H bool tryLoadEf2PdbTemplate(const std::string& templatePath, Ef2PdbTemplate& t, std::string& err)
+#if LF_BODY_EF2H
+{
   t = Ef2PdbTemplate{};
   std::ifstream in(templatePath);
   if (!in) { err = "no " + templatePath + " (cpp/featurise/ef2-featurise writes it)"; return false; }
@@ -770,6 +788,9 @@ inline bool tryLoadEf2PdbTemplate(const std::string& templatePath, Ef2PdbTemplat
   t.loaded = true;
   return true;
 }
+#else
+;
+#endif
 
 inline Ef2PdbTemplate loadEf2PdbTemplate(const std::string& templatePath) {
   Ef2PdbTemplate t;
@@ -810,8 +831,10 @@ inline bool formatEf2FixedInPlace(char* dst, double v, int width, int digits, do
 }
 
 // the template's records (pdb.template, from ef2-featurise / export_input.mjs) with these coordinates
-inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
-                     const std::vector<float>* bfactor = nullptr, const Ef2PdbTemplate* cached = nullptr) {
+LF_ONCE_EF2H void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
+                     const std::vector<float>* bfactor = nullptr, const Ef2PdbTemplate* cached = nullptr)
+#if LF_BODY_EF2H
+{
   Ef2PdbTemplate owned;
   const Ef2PdbTemplate& tpl = (cached && cached->loaded) ? *cached : (owned = loadEf2PdbTemplate(templatePath));
   const uint64_t nAtoms = x.size() / 3;
@@ -881,6 +904,9 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
   if (!body.empty()) fwrite(body.data(), 1, body.size(), f);
   closeOut(f, out);
 }
+#else
+;
+#endif
 
 
 #include "../../cpp/structure.h"
@@ -913,7 +939,9 @@ struct OutputFeatures {
       if (number[t] == INT_MIN) throw std::runtime_error("token " + std::to_string(t) + " has no atom in pdb.template");
   }
 };
-inline std::vector<ScoreAtom> structureAtoms(const std::string& dir, const OutputFeatures& ft) {
+LF_ONCE_EF2H std::vector<ScoreAtom> structureAtoms(const std::string& dir, const OutputFeatures& ft)
+#if LF_BODY_EF2H
+{
   std::ifstream in(dir + "/pdb.template");
   if (!in) throw std::runtime_error("Missing " + dir + "/pdb.template");
   std::vector<float> slots;
@@ -936,6 +964,9 @@ inline std::vector<ScoreAtom> structureAtoms(const std::string& dir, const Outpu
   }
   return atoms;
 }
+#else
+;
+#endif
 inline void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
                            const std::vector<float>& bfactor, const OutputFeatures& ft,
                            const Ef2PdbTemplate* pdbCache = nullptr) {

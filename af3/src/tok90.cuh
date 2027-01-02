@@ -1119,7 +1119,7 @@ template <int NST> struct LayS1 {
 
 template <int NST, int MB, bool E8, bool SHORT_K>
 __global__ void __launch_bounds__(160, MB) tok90Single1K(const __grid_constant__ Params p)
-#if LF_OWN(0)
+#if LF_OWN2(0, 7)
 {
 #if LF_FL90
   using L = LayS1<NST>;

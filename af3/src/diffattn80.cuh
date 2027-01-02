@@ -276,7 +276,7 @@ template <int MT, bool KV2B1, int LAST = 48>
 __global__ void __launch_bounds__(128, fitBlocks(MT == 1 ? 4 : 3, smem48(MT, KV2B1)))
 diffAttn48K(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
             half* __restrict__ out, int n, int heads, int nq, float scale, const float* __restrict__ qBias)
-#if LF_OWN(4)
+#if LF_OWN2(4, 7)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if constexpr (LF_NEVER_80UP_BUT_90) LF_TRAP      // (tryRun()/qkvOnlySelect())

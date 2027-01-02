@@ -10,6 +10,7 @@
 // the transition's widening is [gate | value].
 #pragma once
 #include "../../af3/src/kshard.h"
+#include "host_once.h"
 #ifndef LF_EF2_BONDS_ONLY
 #include "fused256.cuh"
 #include <functional>
@@ -250,7 +251,9 @@ __global__ void fillK(float* out, float v, size_t n)
 ;
 #endif
 
-inline void triangle(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
+LF_ONCE_EF2T void triangle(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing)
+#if LF_BODY_EF2T
+{
   size_t P = (size_t)L * L;
   float* xn = scratch<float>("tri.xn", P * C);
   layerNorm(pair, xn, P, C, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"));
@@ -282,6 +285,9 @@ inline void triangle(float* pair, const float* mask, int L, int C, const std::st
   gemm(xn, F(Tn + "gatingLinear"), g, P, C, C);
   gateMulAddK<<<blocks((C & 3) == 0 ? P * (size_t)(C >> 2) : P * C), 256, 0, STREAM>>>(pair, out, g, P * C);
 }
+#else
+;
+#endif
 // the SwiGLU transition over any rows (the MSA encoder's MSA track too), residual added
 inline void rowsTransition(float* x, size_t P, int C, const std::string& Tn) {
   if (FAST) { transitionFast(x, P, C, Tn); return; }
@@ -388,7 +394,9 @@ inline bool ef2TriProd8hProd8On() {
 inline bool ef2TriProd8hUse(int L, int C) {
   return ef2TriProd8hOn(C) && f8t::applies(C) && ((L + 15) / 16 * 16) >= ef2triprod8h::MIN_NP && L <= 32768;
 }
-inline const Ef2TriProd8hW* ef2TriProd8hTiles(const std::string& Tn, int C) {
+LF_ONCE_EF2T const Ef2TriProd8hW* ef2TriProd8hTiles(const std::string& Tn, int C)
+#if LF_BODY_EF2T
+{
   static LF_TLS std::map<std::string, Ef2TriProd8hW> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
@@ -421,6 +429,9 @@ inline const Ef2TriProd8hW* ef2TriProd8hTiles(const std::string& Tn, int C) {
   Ef2TriProd8hW r{o, ldexpf(1.f, -k), sc + 2 * C};
   return &cache.emplace(Tn, r).first->second;
 }
+#else
+;
+#endif
 #endif
 #include "triout8.cuh"
 // (the 128-unit steps of the live hidden units are cf-af3's alone, for Protenix-2: no extra kernels in the programs of this trunk)
@@ -608,7 +619,9 @@ inline float ef2SwScale(const std::string& Tn) {
 
 inline bool tri8On(int L, int C) { return C == tri90::CZ && PAIR16 && fp8TriHopper() && !fp8Tensor() && tri90::use(L); }
 // one triangle of it. fuse: the pair transition that follows; true where the output kernel ran that too
-inline bool triangle8(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing, const std::string& fuse) {
+LF_ONCE_EF2T bool triangle8(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing, const std::string& fuse)
+#if LF_BODY_EF2T
+{
   const Tri8 t(L);
   const bool wantP8 = (tri90::outputMode(L) == 3);
   const float cns = ef2CnScale(), sws = fuse.empty() ? 4.f : ef2SwScale(fuse);
@@ -634,6 +647,9 @@ inline bool triangle8(float* pair, const float* mask, int L, int C, const std::s
   tri90::triOutGated(prod, pair, L, lp, Tn, nullptr, nullptr, cns, amaxP);
   return false;
 }
+#else
+;
+#endif
 template <class TA, class TP>
 inline bool triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp, const std::string& fuse, bool keepLp16) {      // (true: the output kernel ran transition `fuse` too)
@@ -934,11 +950,16 @@ inline bool bf16Mma() {          // bf16 MMA: Ampere on (a T4's contraction stay
   static int major = ccMajor();
   return major >= 8;
 }
-inline bool triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
-                        const std::string& fuse, bool keepLp16) {
+LF_ONCE_EF2T bool triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
+                        const std::string& fuse, bool keepLp16)
+#if LF_BODY_EF2T
+{
   if (bf16Mma()) return triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF, fuse, keepLp16);
   return triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F, fuse, keepLp16);
 }
+#else
+;
+#endif
 #include "transf8.cuh"
 // pair (bf16) += x (f32), four elements a thread: a T4's down projection, f32 a chunk of rows, into its 16-bit pair
 __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ pair, size_t n4)
@@ -1343,7 +1364,9 @@ ef2QuantPackW1ToF8K(const half* __restrict__ w1h, __nv_fp8_e4m3* __restrict__ q,
 ;
 #endif
 
-inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
+LF_ONCE_EF2T void transition256(float* pair, size_t P, int C, const std::string& Tn)
+#if LF_BODY_EF2T
+{
   CK(cudaGetLastError());  // surface any pending launch error before optional readiness probes
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // an H100/H200 from 64 x 64 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
@@ -1637,6 +1660,9 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     ltGemm(g, Fh(Tn + "transition2"), pair + r0 * C, false, r, I, C, nullptr, false, 1.f);
   }
 }
+#else
+;
+#endif
 #include "../../af3/src/triblocked.cuh"
 // one operand's [projection | gate] (C, 2C) f16 from the interleaved projection and gate (column 2ch is a's
 // channel ch, 2ch + 1 b's), side 0 = a
@@ -1652,7 +1678,9 @@ __global__ void operandInterleavedK(const float* proj, const float* gate, half* 
 ;
 #endif
 // the triangle multiplication in output blocks (af3/src/triblocked.cuh), for a card short of room
-inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
+LF_ONCE_EF2T void triangleBlockedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing)
+#if LF_BODY_EF2T
+{
   static std::map<std::pair<std::string, int>, half*> ops;     // (a derived weight: forgotten with the others)
   static bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : ops) CK(cudaFree(p)); ops.clear(); }); hooked = true; }
@@ -1669,6 +1697,9 @@ inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, con
                  Fh(Tn + "gatingLinear"), nullptr };
   triangleBlockedHalf(pair, mask, L, C, w, outgoing, (size_t)64 << 20);
 }
+#else
+;
+#endif
 // the blocks on the whole form's streaming kernels (af3's triangleBlockedFused): the input kernel over the whole
 // plane for b alone, then over each block's rectangle for a and its gating rows, a bf16 contraction, and the output
 // kernel over the rectangle - where triangleBlockedHalf ran an LN, a GEMM and a transposing gate a chunk and five passes
@@ -1676,7 +1707,9 @@ inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, con
 // 0.023 A from the whole form (the old blocks 0.025)
 // ...in FP8 where the card has FP8 tensor instructions, both directions in the outgoing GEMM's layout (as af3's
 // triangleBlockedTN: the incoming operands read transposed, the plane and blocks padded to 16)
-inline void triangleBlockedTNEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
+LF_ONCE_EF2T void triangleBlockedTNEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing)
+#if LF_BODY_EF2T
+{
   using B16 = __nv_bfloat16;
   using TQ = __nv_fp8_e4m3;
   const int Lp = (L + 15) / 16 * 16; const size_t plane = (size_t)Lp * Lp;
@@ -1707,6 +1740,9 @@ inline void triangleBlockedTNEf2(float* pair, const float* mask, int L, int C, c
   }
   releaseScratch({ "trib." });
 }
+#else
+;
+#endif
 __global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n);     // (below)
 // TA, TP: the operands' and the product's types - bf16 into bf16 where the card has bf16 tensor instructions, and on
 // one that has not (a T4, sm_75) f16 operands into an f32 product a block at a time. The PAIR's type is neither: the
@@ -1756,15 +1792,22 @@ inline void triangleBlockedFusedAs(float* pair, const float* mask, int L, int C,
   }
   releaseScratch({ "trib." });
 }
-inline void triangleBlockedFusedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
+LF_ONCE_EF2T void triangleBlockedFusedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing)
+#if LF_BODY_EF2T
+{
   if (fp8Tensor()) { triangleBlockedTNEf2(pair, mask, L, C, Tn, outgoing); return; }
   if (bf16Mma()) triangleBlockedFusedAs<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing);
   else triangleBlockedFusedAs<half, float>(pair, mask, L, C, Tn, outgoing);
 }
+#else
+;
+#endif
 // Blocks [from, to) of an all-ones-mask pair with the product e4m3, each kernel doing one triangle's output and the next step's input on
 // the tile it holds: outgoing output + incoming input (triOutIn8), incoming output + transition (triOutTrans8). NEON's third, that
 // and the next block's outgoing input as one, is left out: 1% at 800 tokens, none at 1,000. False: not here
-inline bool blocks8(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to) {
+LF_ONCE_EF2T bool blocks8(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to)
+#if LF_BODY_EF2T
+{
   if (!(tri8On(L, C) && tri90::outputMode(L) == 3 && mask == tri90::ONES_MASK)) return false;
   auto B = [&](int b) { return prefix + "/" + std::to_string(b) + "/"; };
   if (prodCalState().needsCal(B(from) + "triangleMultiplicationOutgoing/")) return false;
@@ -1791,9 +1834,14 @@ inline bool blocks8(float* pair, const float* mask, int L, int C, const std::str
   }
   return true;
 }
+#else
+;
+#endif
 // 16-bit twin of blocks8 on Hopper (--no-fp8): fuses outgoing output + incoming input (triOutIn16) and incoming output +
 // transition (triOutTrans16) on an all-ones-mask BF16 pair, keeping f32 sums (bit-exact with triangle256).
-inline bool blocks16Hopper(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to) {
+LF_ONCE_EF2T bool blocks16Hopper(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to)
+#if LF_BODY_EF2T
+{
 #if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
   // fp8Tensor() excludes Hopper. When blocks8 declines the first --fp8 pass, leave it
   // to trunkBlock's triangle8 to collect the product scales for subsequent passes.
@@ -1835,7 +1883,12 @@ inline bool blocks16Hopper(float* pair, const float* mask, int L, int C, const s
   return false;
 #endif
 }
-inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b) {
+#else
+;
+#endif
+LF_ONCE_EF2T void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b)
+#if LF_BODY_EF2T
+{
   std::string B = prefix + "/" + std::to_string(b) + "/";
   bool keepLp16 = false;
   // V100 (sm_70, m8Runnable()): the C=256 fused256 forms issue mma16816, which below sm_75 is emulated in software
@@ -1952,6 +2005,9 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   triangle(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
   pairTransition(pair, L, C, B + "pairTransition/");
 }
+#else
+;
+#endif
 
 // the recycle loop: z (out) = the trunk's last pass
 // ---------------------------------------------------------------- the released models' recycle (parcae)
@@ -2188,8 +2244,10 @@ inline bool ef2Pair16(int L, int C) {
   static const bool hopper = hopperKernels();
   return pairFitsTimes((size_t)L * L, C, hopper ? 6 : LF_EF2_ROOM);
 }
-inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
-                        bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {
+LF_ONCE_EF2T void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
+                        bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16")
+#if LF_BODY_EF2T
+{
   if (from >= to) return;
   tri90::invalidateZeroPlane();         // (the 8-bit planes' padding is zeroed once: whatever used their scratch since wrote over it)
   auto blocks16 = [&](float* p) {
@@ -2214,6 +2272,9 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   PAIR16 = false;
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }
+#else
+;
+#endif
 
 // the language model's per-pass dropout on the released models: biohub's own ESMFold2Processor.fold (esm 3.4.1 and
 // 3.5.0) sets lm_dropout 0.3 (processor.py _lm_dropout_context): lm_encoder.lm_dropout, a fresh mask each pass, over the
@@ -2224,7 +2285,7 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
 constexpr float EF2_FOLD_LM_DROPOUT = 0.3f;
 // a pass's own z_init where the full ESMFold2's MSA encoder draws a fresh subsample every pass (ef2.cu sets it when
 // the alignment is deeper than msaMaxDepth): (re)builds z_init into its argument and encodes that pass's rows over it
-static std::function<void(float*, int)> EF2_PASS_MSA;
+inline std::function<void(float*, int)> EF2_PASS_MSA;
 // Hopper's kernels for the work around the blocks, once a pass (pass90_tu.cu): the pair-weighted averaging (msa16.cuh), and the recycle's
 // dropout, LayerNorm, projection and decay (foldingTrunk). Off: --define=LF_EF2_PWA90=0, --define=LF_EF2_REC90=0
 #ifndef LF_EF2_PWA90
@@ -2262,9 +2323,11 @@ inline const half* recycleProjection90() {
 // into zInitP and read back from there. Null: zInitP
 inline const __nv_bfloat16* EF2_ZI16 = nullptr;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
-inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
+LF_ONCE_EF2T void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
-                         bool deterministic = false, float lmDropout = EF2_FOLD_LM_DROPOUT) {
+                         bool deterministic = false, float lmDropout = EF2_FOLD_LM_DROPOUT)
+#if LF_BODY_EF2T
+{
 #if LF_EF2_MX8_SM12 && defined(LF_EF2_MAIN_TU)
   ef2mx8::warm(STREAM);
 #endif
@@ -2428,6 +2491,9 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     if (check) checkOracle(("trunk pass " + std::to_string(loop) + " out").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/out");
   }
 }
+#else
+;
+#endif
 
 // the distogram's bias on (z + z^T) W: the export's, or af3-any-model's half_logits bias (f/distogram/halfBias), which
 // AF3 adds to each side of half + half^T - so twice - doubled once here (a derived weight, forgotten with the others)

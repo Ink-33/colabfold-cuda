@@ -10,6 +10,10 @@
 // Both: persistent CTAs of three warpgroups (one producer, two consumers of 64 rows each), the pair bf16 (PAIR16) or f32.
 // The design follows biohub's esm 3.5.1 "fast" Hopper kernels (opt_core's transition and trimul_native output kernel).
 #pragma once
+#ifndef LF_ONCE_EF2T
+#define LF_ONCE_EF2T inline
+#define LF_BODY_EF2T 1
+#endif
 #include "../../af3/src/kshard.h"
 // Default-off fused Col gridAttention output projection (goutw90K<e4m3,256,256>) +
 // pairTransition (transIn90SRK<512/1024>) for C=256 sequential Hopper 8-bit blocks.
@@ -181,7 +185,7 @@ T90_DEVI void chainSS128_8(float (&d)[64], uint64_t da, uint64_t db) {
 // TIK: the hidden width (1,024; chai-1's 512) - a template parameter: as a kernel argument it cost ESMFold2's trunk 1%
 template <bool ZB, bool W8 = false, int TIK = TI, bool TMA = false>
 __global__ void __launch_bounds__(NTHR, 1) transIn90K(const __grid_constant__ TParams p)
-#if LF_OWN(2)
+#if LF_OWN2(2, 7)
 {
 #if LF_TRI90
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1724,7 +1728,9 @@ inline bool isFullEf2() {
 }
 inline bool fullProdCal() { return LF_EF2_PROD_CAL && isFullEf2(); }
 inline bool fullKeeps16() { return LF_EF2_FULL_KEEP16 && !LF_EF2_PROD_CAL && isFullEf2(); }
-inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr, int TI = tri90::TI, float swScale = 4.f) {
+LF_ONCE_EF2T void transition(float* pair, size_t P, const std::string& Tn, bool allowF8 = true, float* dst = nullptr, int TI = tri90::TI, float swScale = 4.f)
+#if LF_BODY_EF2T
+{
   const bool w8 = allowF8 && PAIR16 && fp8TriHopper() && !fullKeeps16();
   const TransW& tw = getTransW(Tn, TI, w8);
   using tc5a::map3;
@@ -1807,9 +1813,14 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
 #endif
   else if (PAIR16) launch(transIn90K<true>); else launch(transIn90K<false>);
 }
+#else
+;
+#endif
 #if LF_PAIR_GOUT_TRANS_256
-inline bool goutTransition256(const uint8_t* x8, const uint8_t* wo8, float goutAlpha,
-                              float* pair, size_t P, const std::string& Tn, int TI = tri90::TI, float swScale = 4.f) {
+LF_ONCE_EF2T bool goutTransition256(const uint8_t* x8, const uint8_t* wo8, float goutAlpha,
+                              float* pair, size_t P, const std::string& Tn, int TI = tri90::TI, float swScale = 4.f)
+#if LF_BODY_EF2T
+{
 #if LF_LIVE_UNITS_256_GRAN
   const bool tiGran = (TI >= 128 && TI <= 1024 && (TI % 128) == 0);
   if (!PAIR16 || !fp8TriHopper() || fullKeeps16() || (TI != 512 && TI != 1024 && !tiGran) || P == 0 || P >= ((size_t)1 << 31))
@@ -1852,6 +1863,9 @@ inline bool goutTransition256(const uint8_t* x8, const uint8_t* wo8, float goutA
   else launch(goutTrans256SRK<1024>);
   return true;
 }
+#else
+;
+#endif
 #endif
 // ---------------------------------------------------------------- host: the triangle's output kernel (prod: [CZ][Lp][Lp] bf16; t2 [Lp Lp][CZ])
 inline void triOut(const __nv_bfloat16* prod, const half* t2, float* pair, int L, int Lp, const std::string& Tn) {
@@ -4178,7 +4192,9 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
 #endif
 
 
-inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float cnScale = 16.f, float swScale = 4.f, float* amax = nullptr) {
+LF_ONCE_EF2T bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float cnScale = 16.f, float swScale = 4.f, float* amax = nullptr)
+#if LF_BODY_EF2T
+{
   const int e8 = outputMode(L);
   const bool enabled = !fullKeeps16();      // (its transition is in FP8)
   if (!(enabled && (e8 == 1 || e8 == 3) && PAIR16 && fp8TriHopper() && use(L))) return false;
@@ -4281,8 +4297,13 @@ inline bool triOutTrans(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       pairBf, tPair, L, body_i, body_j, rem, halfN, nTail, tail_nc);
   return true;
 }
+#else
+;
+#endif
 
-inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float pScale, int ld = 0, float cnScale = 16.f, float swScale = 4.f) {
+LF_ONCE_EF2T bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const std::string& TriN, const std::string& TransN, float pScale, int ld = 0, float cnScale = 16.f, float swScale = 4.f)
+#if LF_BODY_EF2T
+{
   const bool enabled = !fullKeeps16();      // (its transition is in FP8)
   if (!(enabled && PAIR16 && fp8TriHopper() && use(L))) return false;
   const bool customLd = ld > Lp;
@@ -4391,6 +4412,9 @@ inline bool triOutTrans8(const uint8_t* prod8, float* pair, int L, int Lp, const
       pairBf, tPair, L, body_i, body_j, rem, halfN, nTail, tail_nc);
   return true;
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- Fused outgoing triOutG (P8) + incoming triIn (W8)
 // Consumes transposed outgoing P8 contraction Q[c][j][i] = P_out[c][i][j] (produced by swapping a8,b8 in triContractTN8)
@@ -4437,7 +4461,7 @@ T90_DEVI void oi_tma_load_3d_h(void* dst, const CUtensorMap* m, uint64_t* bar, i
 
 template <class P = OIParams, bool FORWARD = std::is_same_v<P, OIEParams>, bool FAST_LN = false>
 __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P p)
-#if LF_OWN(2)
+#if LF_OWN2(2, 7)
 {
 #if LF_TRI90
   constexpr bool EDGE = std::is_same_v<P, OIEParams>;
@@ -4876,8 +4900,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
 #endif
 
 
-inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int Lp,
-                      const std::string& OutN, const std::string& InN, float pScale, int ld = 0, float cnScale = 16.f, float lnScale = 16.f) {
+LF_ONCE_EF2T bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int Lp,
+                      const std::string& OutN, const std::string& InN, float pScale, int ld = 0, float cnScale = 16.f, float lnScale = 16.f)
+#if LF_BODY_EF2T
+{
   static const bool enabled = true;
   static const bool i8 = false;
   if (!(enabled && !i8 && PAIR16 && fp8TriHopper() && use(L) && outputMode(L) == 3)) return false;
@@ -4969,6 +4995,9 @@ inline bool triOutIn8(const uint8_t* prod8, float* pair, uint8_t* ab, int L, int
 #endif
   return true;
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- 100% 16-bit (--no-fp8) fused incoming triOutG<0> + pairTransition
 // Eliminates THREE full bf16 pair DRAM passes per block (triOutG write + transIn LN read + transIn residual reload)
@@ -5963,8 +5992,10 @@ inline unsigned* ef2HaccOvf() {
 #endif
 }
 #endif
-inline bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, int Lp,
-                          const std::string& TriN, const std::string& TransN, int TI_in = tri90::TI) {
+LF_ONCE_EF2T bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, int Lp,
+                          const std::string& TriN, const std::string& TransN, int TI_in = tri90::TI)
+#if LF_BODY_EF2T
+{
   static const bool enabled = true;
   if (!(enabled && PAIR16 && hopperKernels() && use(L) && (TI_in == tri90::TI || TI_in == 512))) return false;
   const Grid gd = grid(L, Lp);
@@ -6044,6 +6075,9 @@ inline bool triOutTrans16(const __nv_bfloat16* prod, float* pair, int L, int Lp,
   triOutTrans90F16K<FParams, tri90::TI><<<(unsigned)std::min(p.num_tiles, sms), NTHR, F16_SMEM, STREAM>>>(p);
   return true;
 }
+#else
+;
+#endif
 #if LF_EF2_OUTIN16 && defined(LF_EF2_MAIN_TU)
 // Zero trailing rows [L, Lp) of all 2*CZ BF16 planes once per trunkBlocks call so padded contractions read clean zeros.
 inline void zeroPlane16(__nv_bfloat16* ab, int L, int Lp) {

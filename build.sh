@@ -1336,7 +1336,7 @@ for port in "${ports[@]}"; do
         af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:coltr90_e8_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
         af2:msa_rowqkvg90_tu.cu|af2:msatr90_3wg_tu.cu|af2:opm90_af2_tu.cu|af2:qkvg90_tu.cu|af2:rowfp8_90_tu.cu|\
         af3:trioutin16_tu.cu|af3:glu90_wide.cu|af3:ofold_moe90_tu.cu|bioemu2:tokattn90_tu.cu|bioemu2:s2q90_tu.cu|bioemu2:glu90_tu.cu|\
-        ef2:ef2gemm90_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)
+        ef2:ef2gemm90_tu.cu|ef2:ef2gemm90_b_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
         af3:mpfa12_tu.cu|af3:mx8diff12_tu.cu|af3:mx8diff2_12_tu.cu|af3:mx8glu3_12_tu.cu|\
         af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8grid12_1pbig_tu.cu|af3:mx8grid12_mpfa_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\
@@ -1517,13 +1517,13 @@ for port in "${ports[@]}"; do
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
-          denoisegemm90_tu.cu|denoisegemm90_b_tu.cu|ef2gemm90_tu.cu|ginw90_tu.cu|ginw90_many_tu.cu) unit_mib=3072 ;;
+          denoisegemm90_tu.cu|denoisegemm90_b_tu.cu|ef2gemm90_tu.cu|ef2gemm90_b_tu.cu|ginw90_tu.cu|ginw90_many_tu.cu) unit_mib=3072 ;;
           flash90_4x4*|flash90_long*) unit_mib=2560 ;;
           *) unit_mib=1024 ;;
         esac
         inc=(); [ "${x##*/}" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) [ -n "$port_kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" || opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/heads_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; af2:*/evoformer_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) [ -n "$port_kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" || opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/heads_driver_tu.cu|af3:*/ofold_driver_tu.cu|ef2:*/trunk_driver_tu.cu|ef2:*/heads_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; af2:*/evoformer_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; esac
         # The same sources have separate objects in the two ports. LF_AF2_ONLY is unset in joint builds.
         case "$port:${x##*/}" in
           af2:tout90_tu.cu|af2:tout90_hot_tu.cu) inc+=(-DLF_TOUT90_AF2=1) ;;
@@ -1550,7 +1550,7 @@ for port in "${ports[@]}"; do
             af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12=1\ *|af2:kshard5_tu.cu\ *-DLF_AF2_SEER_SM12\ *) ;;
             *) how=listed_shard full_mib=$unit_mib unit_mib=2816 ;;
           esac
-        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu || "$port:${x##*/}" == af2:evoformer_driver_tu.cu ]]; then
+        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu || "$port:${x##*/}" == af2:evoformer_driver_tu.cu || "$port:${x##*/}" == ef2:trunk_driver_tu.cu || "$port:${x##*/}" == ef2:heads_driver_tu.cu ]]; then
           how=cut_driver
         fi
         # AF2 needs its own object if --models left that source out of AF3.
