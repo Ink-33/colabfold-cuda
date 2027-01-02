@@ -90,12 +90,13 @@ static void runCase(const char* label, int rows, int cacheRows, const std::vecto
   }
 
   std::vector<float> ref(outN), got(outN);
+  // Keep +0 as the expected zero-limit value. A missing candidate write must differ.
   CK(cudaMemset(dRef, 0, outN * 4));
   mfold::attnGqa4K<<<dim3(rows, kvHeads), dim3(64, 4)>>>(dQkv, dK, dV, dRef, dLim, dOwn, heads, qStride, kStride, scale);
   CK(cudaDeviceSynchronize());
   CK(cudaMemcpy(ref.data(), dRef, outN * 4, cudaMemcpyDeviceToHost));
 
-  CK(cudaMemset(dGot, 0, outN * 4));
+  CK(cudaMemset(dGot, 0xa5, outN * 4));
   mfold::attnGqa4TwoRowsK<<<dim3(blocks(rows, 2), kvHeads), dim3(32, 8)>>>(
       dQkv, dK, dV, dGot, dLim, dOwn, rows, heads, qStride, kStride, scale);
   CK(cudaDeviceSynchronize());
@@ -103,7 +104,7 @@ static void runCase(const char* label, int rows, int cacheRows, const std::vecto
   verifyExact("2R", label, rows, ref, got);
 
   if (test8) {
-    CK(cudaMemset(dGot, 0, outN * 4));
+    CK(cudaMemset(dGot, 0xa5, outN * 4));
     mfold::attnGqa4EightRowsK<<<dim3(kvHeads, blocks(rows, 8)), 128, mfold::ATTN_GQA8_SMEM>>>(
         dQkv, dK, dV, dGot, dLim, dOwn, rows, heads, qStride, kStride, scale);
     CK(cudaDeviceSynchronize());
@@ -112,7 +113,7 @@ static void runCase(const char* label, int rows, int cacheRows, const std::vecto
   }
 
   if (test16) {
-    CK(cudaMemset(dGot, 0, outN * 4));
+    CK(cudaMemset(dGot, 0xa5, outN * 4));
     mfold::attnGqa4SixteenRowsK<<<dim3(kvHeads, blocks(rows, 16)), 128, mfold::ATTN_GQA16_SMEM>>>(
         dQkv, dK, dV, dGot, dLim, dOwn, rows, heads, qStride, kStride, scale);
     CK(cudaDeviceSynchronize());
