@@ -58,7 +58,20 @@ inline bool ensureReadyUp() {
   int st = sDevUpState[dev].load(std::memory_order_acquire);
   if (st == 0) {
     if (capturingNow()) return false;
+#if LF_DT_F16_UP_SM12_AUTO
+    // Probe once for this device. A different GPU in the process can have
+    // a different SM count even when both devices report sm_120.
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    const bool eligible = prop.major == 12 && prop.minor == 0 && prop.multiProcessorCount == 188 &&
+                          prop.sharedMemPerBlockOptin >= 49712u;
+    st = eligible && readyUp() ? 1 : -1;
+#else
     st = readyUp() ? 1 : -1;
+#endif
     sDevUpState[dev].store(st, std::memory_order_release);
   }
   return st == 1;
@@ -179,17 +192,20 @@ inline const half* packedUp(const half* wPtr, int K, int I, bool up3) {
 // Fused exact FP16-F32 TMA SwiGLU up-projection (2-way and Boltz-2 3-way).
 inline bool runUpSwiglu(const half* X, const std::string& wName, half* Y, size_t rows, int K, int I, bool up3) {
   if (!upRuntimeOn()) return false;
-  if (LF_DT_F16_UP_SM12_AUTO && (!up3 || rows < 1000 || ccOf() != 120 || tri90::smCount() != 188)) return false;
+#if LF_DT_F16_UP_SM12_AUTO
+  if (!up3 || rows < 1000 || ptc::f16WeightDropBits(3) != 0) return false;
+#else
+  if (!active()) return false;
+#endif
   const int mult = up3 ? 3 : 2;
-  if (!active() || rows < 256 || K <= 0 || K > INT_MAX / 2 || (K & 31) != 0 ||
+  if (rows < 256 || K <= 0 || K > INT_MAX / 2 || (K & 31) != 0 ||
       (up3 ? (I < 32 || I > INT_MAX / 3 || (I & 31) != 0) : (I < 64 || I > INT_MAX / 2 || (I & 63) != 0)) ||
       !X || !Y || X == Y || (((uintptr_t)X | (uintptr_t)Y) & 15u) != 0 ||
       rows > (size_t)INT_MAX / (size_t)std::max(2 * K, I) ||
       lenW(wName) != (size_t)K * (size_t)(mult * I))
     return false;
-  const int sms = tri90::smCount();
-  if (sms < LF_DT_F16_SM12_MIN_SMS) return false;
-  if (!ensureReadyUp()) return false;
+  const int sms = LF_DT_F16_UP_SM12_AUTO ? 188 : tri90::smCount();
+  if (sms < LF_DT_F16_SM12_MIN_SMS || !ensureReadyUp()) return false;
   const int minTiles = up3 ? (((int)rows + 95) / 96) * (I / 32)
                            : (((int)rows + 63) / 64) * (I / 64);
   if (minTiles < (sms * 2) / 3) return false;
