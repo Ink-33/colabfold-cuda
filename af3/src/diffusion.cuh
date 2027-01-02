@@ -4560,6 +4560,63 @@ inline bool diffE8Lt() {
   return lt;
 #endif
 }
+#if LF_DIFF_E8PLAN_OB0_SM89
+// LF_DIFF_E8PLAN_OB0_SM89 (common.cuh). The plan is between the default step and the e4m3 projection, so a build of it needs the
+// default job - neither e4m3 at every step nor the rotated query/key/value, and the int8 sums under --approx it was measured beside -
+// and a default step whose projection is the f16 one: the int8 projections (LF_DIFF_I8_SM89_QKV, LF_DIFF_QKV_MC_I8) would take a
+// block the mask keeps, the rotated int8 one (LF_DIFF_I8_RHT64) every block. The sparse cluster attention (LF_DIFF_CLUSTER80) is
+// refused too: it refreshes by the age of the step graph, which a change of mask retires. So is the 16-bit tail of this card
+// (LF_DIFF_LOW16_SM89): with it a default fold of the model has a 16-bit schedule, and the plan would be off for every one. A level
+// for every model (LF_DIFF_LOW16_LEVEL above 0) is not this card's switch and is left to the fold's own test.
+// Not refused, since the plan leaves them as the build's default step has them: the switches of the out, up and down sums
+// (LF_DIFF_I8_SM80, LF_DIFF_I8_SM89, LF_DIFF_I8_OB0_HYB, LF_DIFF_I8_ROOM, LF_DIFF_I8_ADA_APPROX_FIX, LF_DIFF_BLK16_SM89, LF_TOK2R_SM89)
+// and LF_DIFF_BIAS_E8_SM89, whose e4m3 bias waits for diffE8Lt(), off for this model.
+static_assert(!(LF_DIFF_E8_OB0_SM89) && !(LF_QKV_HAD256_SM89) && (LF_DIFF_I8_ADA_APPROX_OB0) && (LF_DIFF_E8) && !(LF_DIFF_I8_SM89_QKV) &&
+              !(LF_DIFF_LOW16_SM89),
+              "LF_DIFF_E8PLAN_OB0_SM89 needs LF_DIFF_E8_OB0_SM89=0, LF_QKV_HAD256_SM89=0, LF_DIFF_I8_ADA_APPROX_OB0=1, LF_DIFF_E8=1, "
+              "LF_DIFF_I8_SM89_QKV=0 and LF_DIFF_LOW16_SM89=0");
+#if LF_DIFF_QKV_MC_I8 || LF_DIFF_I8_RHT64 || LF_DIFF_CLUSTER80      // (their headers are the main unit's alone: asked of the preprocessor)
+#error "LF_DIFF_E8PLAN_OB0_SM89 needs LF_DIFF_QKV_MC_I8=0, LF_DIFF_I8_RHT64=0 and LF_DIFF_CLUSTER80=0"
+#endif
+#include "e8plan.h"
+// (what a fold the plan is on for needs of the job: the model on an RTX 40 or L40S with the FP8 forms on and --approx, one GPU, no
+//  16-bit schedule - `no16`, the fold's DiffLow16::Off. The fold's memory plan asks this much; the sampler, which knows the call,
+//  asks more of it - its rows, its path, its levels - before the plan is on)
+inline bool e8pFoldOk(bool no16) {
+  return E8P_MODEL && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox() && no16 && !diffStep16() && mg::WORLD == 1 && sh::DLO < 0;
+}
+// (the table: LF_E8P_PLAN, read once a process where a fold first asks and kept, as a resident server's environment is. Reading it
+//  fails nothing: a fold's memory plan asks e8pTable(), and a value that is not a table counts no pack there - it runs none.
+//  e8pPlan() is the sampler's, asked only by a call every other condition of the plan's fold holds for: there such a value fails the
+//  job, with the reason. A call the plan is off for so never fails by it)
+struct E8Table { E8Plan plan; bool ok = false; std::string why; };
+inline const E8Table& e8pTable() {
+  static const E8Table table = [] {
+    const char* e = std::getenv("LF_E8P_PLAN");
+    E8Table t;
+    t.ok = e8pParse(e && *e ? e : "1e9:8.0@000180,8.0:2.0@ffffff,2.0:0@000181", t.plan, t.why);
+    return t;
+  }();
+  return table;
+}
+inline const E8Plan& e8pPlan() {
+  const E8Table& t = e8pTable();
+  if (!t.ok) {
+    lfFailJob("LF_E8P_PLAN=" + t.plan.text + ": " + t.why + " (HI:LO@HEX[,HI:LO@HEX...] with LO < HI in decimal digits and HEX of one to six "
+              "hex digits, or none)");
+  }
+  return t.plan;
+}
+inline bool e8pTrace() {
+  static const bool on = [] { const char* t = std::getenv("LF_E8P_TRACE"); return t && *t && std::strcmp(t, "0") != 0; }();
+  return on;
+}
+// (the plan's own permission, and the only e4m3 form it gives the model: block b's query/key/value/gate projection in a step whose
+//  mask, set by the sampler for that step alone, leaves the block out. Outside such a step the mask is all ones and this is false)
+inline bool e8pE8(int b) {
+  return E8P_MODEL && b >= 0 && b < 24 && !((E8P_F16 >> b) & 1u) && ccOf() == 89 && fp8Tensor() && lfmath::allowApprox() && !diffStep16();
+}
+#endif
 // (gate, scale and shift shared by the samples: row r reads row r % period)
 template <class TO, class TI>
 void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* scale, const TI* shift,
@@ -6460,7 +6517,19 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
     // The permuted output and down packs are Hopper-only. SM89/120 use the plain layout for all four.
     const size_t stepW8Total = diffE8Lt() ? denW8Bytes((size_t)tc.nblocks * w8PerBlk, directDenW8(false)) : 0;
     const size_t stepW8Res = diffE8ResidentBytes();
+#if LF_DIFF_E8PLAN_OB0_SM89
+    // (the plan's fold: stepW8Total is 0, diffE8Lt() being off for the model, and the step's packs are the e4m3 query/key/value/gate
+    //  ones of the blocks the table can give that projection (E8Plan::e8, e8plan.h) - none for all-ones masks over the table's whole
+    //  span, which plans as the default job does, and none for a value that is not a table. The sampler turns the plan off for a
+    //  call that would ask a block this did not count; that call, and any the sampler's tests turn the plan off for, has had the
+    //  count all the same. The count is the planner's room, not a reservation: a pack that finds no memory ends the process by
+    //  the pool's own error, as any weight pack's does)
+    const size_t e8pW8 = e8pFoldOk(!keepBias16) && !anyUp && C == 768 && e8pTable().ok
+        ? denW8Bytes((size_t)__builtin_popcount(e8pTable().plan.e8) * 4 * C * C, directDenW8(false)) : 0;
+    const size_t stepW8 = stepW8Total + e8pW8 > stepW8Res ? stepW8Total + e8pW8 - stepW8Res : 0;
+#else
     const size_t stepW8 = stepW8Total > stepW8Res ? stepW8Total - stepW8Res : 0;
+#endif
     const size_t stepAfter = (size_t)n * (ldnS + ldrS) * 2 + (size_t)n * 360000 + stepW8;
     const size_t pnFreed = (given && sh::DLO < 0) ? pairs * Cz * 2 : 0;   // !lazy releases dt.pn16 before step 0
     const size_t stepAfterAll = stepAfter > pnFreed ? stepAfter - pnFreed : 0;
@@ -7947,6 +8016,17 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
              !useRht64 &&
 #endif
              (q8m == 1 || (diffE8Lt() && !anyUp)) && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+#if LF_DIFF_E8PLAN_OB0_SM89
+      // (a block the running sampler step's plan gives the e4m3 projection: the line above's test of the rows, with the plan's permission
+      //  where diffE8Lt() stands - off for this model, so nothing decided above or below from it moves. What tells the two projections
+      //  apart from here on reads qkv8: the e4m3 rows' scratch just below, the scale the norm is given and where it writes, the product's
+      //  branch, which packs the block's weight at its first eager step. A block the mask keeps, and any block under 64 rows, is the
+      //  default step's. E8P_RAN tells the sampler's trace which blocks took it)
+      if (!qkv8 && e8pE8(b)) {
+        qkv8 = !anyUp && !tok && !shardedQ && C == 768 && krows >= 64 && grows > 0 && (ldr % 4) == 0 && (ldn % 4) == 0;
+      }
+      if (E8P_MODEL && b < 24) { E8P_RAN |= 0x1000000u | (qkv8 ? 1u << b : 0u); }
+#endif
 #if LF_QKV_HAD256_SM89
       // 🔴 (directDenW8: sm_89 with --fp8 --approx, and a packer that keeps nothing by its source's address - the turned copy is scratch,
       //  one address for every block. Nothing here reads fl90::PV_HACC_OFF: a redone seed takes the same form. qkvHadRowsE8K reads the

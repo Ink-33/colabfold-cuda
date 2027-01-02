@@ -85,6 +85,11 @@ void setupModel(const std::string& m, bool haveWeights, bool fast) {
   DIFF_I8_ADA_APPROX = m == "boltz2" || (LF_DIFF_I8_ADA_APPROX_OB0 && !LF_DIFF_E8_OB0_SM89 && m == "openbind0");
 #endif
   DIFF_E8LT_ADA_OFF = !LF_DIFF_E8_OB0_SM89 && m == "openbind0";
+#if LF_DIFF_E8PLAN_OB0_SM89
+  // (the model of the plan. diffE8Lt() stays off for it, as the line above has it: the plan permits the query/key/value/gate projection
+  //  alone, a block of a sampler step at a time - e8pE8, diffusion.cuh)
+  E8P_MODEL = m == "openbind0";
+#endif
 #if LF_QKV_HAD256_SM89
   QKV_HAD256_SM89_MODEL = LF_QKV_HAD256_SM89 == 1 || m == "openbind0";
   DIFF_E8LT_ADA_OFF = false;
@@ -260,6 +265,9 @@ void resetServedJob() {
   PN16_GIVEN = nullptr;
   DIFF_EXTRA_BIAS = nullptr;
   DIFF_BIAS_E8_ROWS5 = false;
+#if LF_DIFF_E8PLAN_OB0_SM89
+  E8P_F16 = 0xffffffu; E8P_RAN = 0;
+#endif
   DT_PHASE = 0; DT_FORK = false; DT_FORK_PLAN = false;
   DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false; DEC_FUSE_LN = {};
   DT_PRE_ON = false; DT_PRE_GN = nullptr; DT_PRE_GR = nullptr;

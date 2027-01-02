@@ -3065,6 +3065,54 @@ inline bool DIFF_I8_HYB_QK = false;
 inline bool DIFF_I8_ADA_MODEL = false, DIFF_E8_ADA_MODEL = false;
 inline bool DIFF_E8LT_ADA_OFF = false;       // (diffE8Lt() off on an RTX 40 or L40S: OpenBind-0, LF_DIFF_E8_OB0_SM89)
 inline bool DIFF_I8_ADA_APPROX = false;      // (...and under --approx too, where it is faster than the 16-bit sums: Boltz-2)
+// (opt-in, 1: OpenBind-0 on an RTX 40 or L40S with the FP8 forms on and --approx takes the e4m3 query/key/value/gate projection - the
+// norm's e4m3 rows and the cuBLASLt product, the projection LF_DIFF_E8_OB0_SM89=1 has - in some transformer blocks of a sampler step and
+// keeps the default step's f16 one in the others, never both in a block, by a table of noise bands, each with the 24-bit mask of the
+// blocks that stay f16 (bit b: block b). Compiled in (diffusion.cuh): blocks 7 and 8 where 8 A <= tHat < 1e9 A, all 24 blocks where
+// 2 A <= tHat < 8 A, blocks 0, 7 and 8 where 0 <= tHat < 2 A. LF_E8P_PLAN="HI:LO@HEX[,HI:LO@HEX...]" replaces the table, `none` is no
+// block at any step (e8plan.h: the spelling, and which band is a step's). It is read once a process; a value that is not a table
+// fails the job of a call the plan is on for (lfFailJob) and no other: a call the plan is off for is never failed by it.
+// A call the plan is on for says its table in one line on stderr. LF_E8P_TRACE=1, read on its own: a line a step there with tHat,
+// the mask asked (f16=), the blocks that took the e4m3 projection (e8=) and how the step ran (graph=: eager, capture, replay or
+// refused), and a line for a call of this model on this card that the plan is off for, with the tests that turned it off.
+// diffE8Lt() stays off for the model, so nothing else of the job is asked: the out, up and down sums, the attention's bias and the
+// room the job plans for them are the default job's, int8 sums where that has them and its 16-bit ones where it has not (--frames, a
+// redone seed group). The plan permits the projection alone (e8pE8, diffusion.cuh) and only in a step of the host's sampler loop on
+// one GPU, of a fold without a 16-bit schedule (LF_DIFF_LOW16_LEVEL: mixed, full or preparation-only), a call of 64 rows or more
+// (tokens times samples, what the projection needs) that neither the speculative sampler (LF_SPEC_PICARD_DIFF) nor a Hopper's loop
+// graph takes, and no level that asks a block the fold's memory plan did not count; any other call of the denoiser has the default
+// job's projection in every block (the plan is off), by the default job's eligibility and fallback rules.
+// A fold's memory plan counts one e4m3 pack (2.25 MiB) for each block the table can give that projection at a level of
+// 0 <= tHat < 1e9 A, by the lookup's own precedence: a band the earlier ones hide adds none, a level in no band all 24, all-ones
+// masks over the whole span none. That span is what is counted, not a cutoff of levels: a level of 1e9 A or more is in no band of
+// the compiled table and asks all 24 blocks, two of them not counted, so the plan is off for that call; a table with a band there
+// that asks nothing uncounted, or `none`, stays on. The count (49.5 MiB for the compiled table, 54 for `none`) is charged where the
+// planner weighs the biases a fold keeps, less the packs already resident, before the sampler knows the call's rows, path or
+// levels: the charge can precede the plan's being turned off by any of those. Near a memory limit it can change the biases a job
+// keeps and whether the INT8 sums are admitted, hence where their 16-bit fallback is taken: the rules are the default job's, the
+// arithmetic they select there need not be. Not measured there. A pack itself is made by the first projection that asks it, and
+// only when the cache does not hold it.
+// A step whose mask is not the step before's retires the step graph, as a mixed schedule does: it runs eagerly, and the next
+// unchanged step attempts the capture where the step graphs are on and the stage timers off (a job without the graphs or with the
+// timers runs every step eagerly). A call the plan is off for has no graph retired by the plan; a mixed schedule still retires its own.
+// Blocks 7 and 8 are the two whose Q and K a Hopper keeps in 16 bits at the steps ending between 8.2 and 0.08 A (LF_DIFF_QK16_WIN,
+// diffqk in diffusion.cuh); that window is between two forms of the Hopper projection, this table between the two an RTX 40 or L40S has.
+// LF_E8P_PLAN=1e9:0.1@000180,0.1:0@ffffff is a comparison table after Hopper's blocks and levels (a hybrid: start as on `warp-hopper`,
+// 16-bit tail as on `faster`), not the default: blocks 7 and 8 f16 to 0.1 A, all 24 below; 1,324 of a 200-step fold's 4,800 block-steps f16.
+// Measured on an L40, 7fz0 (177 tokens) and 8aui (896), five samples, one seed: with LF_E8P_PLAN=1e9:0@ffffff the 19 files a fold
+// writes are the default build's, byte for byte, and 8aui's with --frames too. Checked with the other denoiser switches at their defaults.
+// 0: compiled out)
+#ifndef LF_DIFF_E8PLAN_OB0_SM89
+#define LF_DIFF_E8PLAN_OB0_SM89 0
+#endif
+#if LF_DIFF_E8PLAN_OB0_SM89 != 0 && LF_DIFF_E8PLAN_OB0_SM89 != 1
+#error "LF_DIFF_E8PLAN_OB0_SM89 must be 0 or 1"
+#endif
+#if LF_DIFF_E8PLAN_OB0_SM89
+inline bool E8P_MODEL = false;                   // (OpenBind-0: diffdrv::setupModel)
+inline LF_TLS uint32_t E8P_F16 = 0xffffffu;      // (the blocks that keep the f16 projection: the running step's, all 24 outside a step of the plan's fold)
+inline LF_TLS uint32_t E8P_RAN = 0;              // (bit b: block b took the e4m3 projection since the sampler cleared this; bit 24: the blocks ran on the host)
+#endif
 // bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
 inline bool bf16Kernels() {
   static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();

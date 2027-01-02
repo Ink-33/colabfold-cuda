@@ -1317,6 +1317,56 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     if (specAllowed) { dfOpt->specWinK = spCfg.maxK; dfOpt->specWinGb = spCfg.preWinGb; }
   }
 #endif
+#if LF_DIFF_E8PLAN_OB0_SM89
+  // (the plan's fold of the host's loop below. Of the job, e8pFoldOk (diffusion.cuh); of this call, 64 rows or more, which the e4m3
+  //  projection needs, and that loop itself: neither the speculative sampler's path nor the loop graph's, whose steps set no mask
+  //  (the loop graph is a Hopper card's, which e8pFoldOk's card is not: asked here all the same); of its levels, none that asks a
+  //  block the fold's memory plan did not count (E8Plan::e8: with the compiled table a level of 1e9 A or more, which no band of it
+  //  holds; a table with a band there is turned off by such a level only where that band asks a block that was not counted, and
+  //  `none`, which counted all 24, is not). The fold's memory plan has read the table by now, without failing (e8pTable).
+  //  e8pPlan(), where a value that is not a table fails the job, is asked only once the call's other conditions hold: a call the
+  //  plan is off for is never failed by the table, has no graph dropped and no mask set by the plan (a mixed schedule drops its
+  //  own, above) and keeps the default job's eligibility and fallback rules. Its fold's memory plan has charged the table's packs
+  //  all the same, before this call's rows, path or levels were known: near a memory limit that can change what those rules
+  //  select (common.cuh).
+  //  A step graph holds the blocks of the step it was captured at: the fold starts without one of an earlier call
+  //  and leaves none behind but one whose blocks are all f16, as a call that is not its step has them)
+#if LF_SPEC_PICARD_DIFF
+  const bool e8pSpec = specAllowed;
+#else
+  const bool e8pSpec = false;
+#endif
+#if CUDART_VERSION >= 12040
+  const bool e8pLoop = loopPath;
+#else
+  const bool e8pLoop = false;
+#endif
+  const size_t e8pRows = dfOpt ? (size_t)dfOpt->n * ns : (size_t)0;
+  const bool e8pAsk = dfOpt && e8pFoldOk(low16 == DiffLow16::Off) && e8pRows >= 64 && !e8pSpec && !e8pLoop;
+  const bool e8pFold = e8pAsk && (e8pNeeds(e8pPlan(), tHats.data(), steps) & ~e8pPlan().e8) == 0;
+  auto e8pDrop = [&] {
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+    const bool wide = qkGraphs.swapped;
+    qkGraphs.select(!wide); dropStep();
+    qkGraphs.select(wide);
+#endif
+    dropStep();
+  };
+  uint32_t e8pMask = 0xffffffu, e8pRan = 0;      // (the mask the step graph was captured at; the blocks that took the e4m3 projection there)
+  int e8pAsked = 0, e8pKept = 0, e8pSteps = 0;   // (the trace's sums: the block-steps asked f16, those that ran it)
+  int e8pHow[4] = {0, 0, 0, 0};                  // (the trace's: the steps that ran eager, captured, replayed, with a capture refused)
+  if (e8pFold) { e8pDrop(); }
+  if (e8pFold) {      // (the table a fold ran with, in the job's log with or without the trace)
+    fprintf(stderr, "e8p fold: plan=%s steps=%d samples=%d\n", e8pPlan().text.c_str(), steps, ns);
+  } else if (E8P_MODEL && ccOf() == 89 && e8pTrace()) {
+    fprintf(stderr, "e8p: plan off, default projection (OpenBind-0 on sm_89; FP8 forms and --approx %d, one GPU %d, no 16-bit schedule %d, "
+            "the fold given %d, rows %zu of 64, not the speculative sampler %d, not the loop graph %d, "
+            "no level asks a block the memory plan did not count %s)\n",
+            fp8Tensor() && lfmath::allowApprox() ? 1 : 0, mg::WORLD == 1 && sh::DLO < 0 ? 1 : 0,
+            low16 == DiffLow16::Off && !diffStep16() ? 1 : 0, dfOpt ? 1 : 0, e8pRows, e8pSpec ? 0 : 1, e8pLoop ? 0 : 1,
+            e8pAsk ? "0" : "unchecked");      // (asked only of a call every other condition holds for)
+  }
+#endif
   if (onLevels) onLevels(tHats);       // every step's noise level, before the first step
   float* dLevels = scratch<float>("sample.levels", steps);
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -2040,7 +2090,43 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
     selectStep(step);
+#if LF_DIFF_E8PLAN_OB0_SM89
+    // (the step's blocks for the denoiser call below and for nothing after it: all f16 again as soon as the call returns, before
+    //  the frame hook and the guidance - and when it throws)
+    struct E8PlanStep { ~E8PlanStep() { E8P_F16 = 0xffffffu; } } e8pStep;
+    int e8pBand = -1;
+    cudaGraphExec_t e8pG0 = nullptr; const float* e8pIn0 = nullptr; int e8pNs0 = 0; bool e8pRef0 = false;
+    if (e8pFold) {
+      const uint32_t f16 = e8pMaskAt(e8pPlan(), (float)tHat, e8pBand);
+      if (f16 != e8pMask) { e8pDrop(); e8pMask = f16; }      // (other blocks than the captured step's: an eager step, then its own graph)
+      E8P_F16 = f16;
+      E8P_RAN = 0;
+      // (for the trace alone: the step graph as the call finds it)
+      if (e8pTrace()) { e8pG0 = dfOpt->graph; e8pIn0 = dfOpt->graphInput; e8pNs0 = dfOpt->graphNs; e8pRef0 = dfOpt->graphRefused; }
+    }
+#endif
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
+#if LF_DIFF_E8PLAN_OB0_SM89
+    E8P_F16 = 0xffffffu;
+    // (asked and run: the blocks ran on the host in an eager or captured step and told which took the e4m3 projection; a replayed
+    //  graph's are those of the step it was captured at, under this mask. Where they are not the blocks asked - a shape the
+    //  projection cannot take - the line says so. graph=, how the step ran. replay: the blocks' host code did not run, the step
+    //  graph was launched. capture: it ran and left a step graph that was not there, or was another batch's. refused: it ran and
+    //  this step's capture was refused - the steps after it run eager. eager: it ran and no capture was attempted)
+    if (e8pFold && e8pTrace()) {
+      const bool host = (E8P_RAN & 0x1000000u) != 0;
+      if (host) { e8pRan = E8P_RAN & 0xffffffu; }
+      const uint32_t asked = ~e8pMask & 0xffffffu;
+      e8pAsked += __builtin_popcount(e8pMask); e8pKept += 24 - __builtin_popcount(e8pRan); ++e8pSteps;
+      const bool fresh = dfOpt->graph && (dfOpt->graph != e8pG0 || dfOpt->graphInput != e8pIn0 || dfOpt->graphNs != e8pNs0);
+      const int how = !host ? 2 : fresh ? 1 : dfOpt->graphRefused && !e8pRef0 ? 3 : 0;
+      static const char* const names[4] = {"eager", "capture", "replay", "refused"};
+      ++e8pHow[how];
+      fprintf(stderr, "e8p step=%d that=%.9g f16=%06x e8=%06x band=%d plan=%s samples=%d graph=%s%s\n", step - 1, (double)(float)tHat,
+              (unsigned)e8pMask, (unsigned)e8pRan, e8pBand, e8pPlan().text.c_str(), ns, names[how],
+              e8pRan == asked ? "" : " (the e4m3 projection did not run in every block asked)");
+    }
+#endif
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
 #if LF_PHYS_GUIDE
@@ -2123,6 +2209,13 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
   }
+#if LF_DIFF_E8PLAN_OB0_SM89
+  if (e8pFold && e8pMask != 0xffffffu) { e8pDrop(); }
+  if (e8pFold && e8pTrace()) {
+    fprintf(stderr, "e8p fold end: %d steps, f16 asked in %d block-steps of %d, run in %d; steps eager %d, capture %d, replay %d, refused %d\n",
+            e8pSteps, e8pAsked, 24 * e8pSteps, e8pKept, e8pHow[0], e8pHow[1], e8pHow[2], e8pHow[3]);
+  }
+#endif
 #if LF_ALGO_PHI_TAPER
   if (proc().mem && (opt.msWeightMode != 0 || opt.gammaMinOverride >= 0.0 || opt.gammaTaperHi > 0.0 || opt.termW0Sigma > 0.0))
     fprintf(stderr, "[algo-phi] mode=%d p=%.2f term_w0=%.3f term_w0_hits=%d steps=%d gamma_min=%.3f taper_hi=%.3f churn_off=%d w_cnt=%d w_mean=%.4f w_min=%.4f w_max=%.4f\n",
