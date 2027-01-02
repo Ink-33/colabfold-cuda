@@ -13,16 +13,29 @@
 #ifndef LF_BE2_S2Q_SM80
 #define LF_BE2_S2Q_SM80 0
 #endif
+#ifndef LF_BE2_S2Q_SM89
+#define LF_BE2_S2Q_SM89 0
+#endif
+#ifndef LF_BE2_S2Q_BM32
+#define LF_BE2_S2Q_BM32 0
+#endif
 
 #if LF_BE2_S2Q_SM80 != 0 && LF_BE2_S2Q_SM80 != 1
 #error "LF_BE2_S2Q_SM80 must be 0 or 1"
 #endif
 #if LF_BE2_S2Q_SM80
+#if LF_BE2_S2Q_SM89 != 0 && LF_BE2_S2Q_SM89 != 1
+#error "LF_BE2_S2Q_SM89 must be 0 or 1"
+#endif
+#if LF_BE2_S2Q_BM32 != 0 && LF_BE2_S2Q_BM32 != 1
+#error "LF_BE2_S2Q_BM32 must be 0 or 1"
+#endif
 namespace be2_s2q80 {
 
 struct Ready {
   bool v1 = false;
   bool v5 = false;
+  bool v5_32 = false;
 };
 
 Ready ready();
@@ -34,6 +47,9 @@ void launchV1(const half* xa, const half* w12Atom, const half* h12U, const half*
 void launchV5(const half* xa, const half* w12Atom, const half* h12U, const half* h12Vb,
               const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
               int S, int N, int T, int I, cudaStream_t stream);
+void launchV5BM32(const half* xa, const half* w12Atom, const half* h12U, const half* h12Vb,
+                  const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
+                  int S, int N, int T, int I, cudaStream_t stream);
 
 }  // namespace be2_s2q80
 #endif
