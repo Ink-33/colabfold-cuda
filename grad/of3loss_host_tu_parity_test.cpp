@@ -8,7 +8,8 @@
 //   g++ -std=c++17 -O2 -DLF_GRAD_OF3_LOSS_HOST=1 -I. -Igrad grad/of3loss_host_tu_parity_test.cpp /tmp/of3loss_host.o -pthread -o /tmp/of3loss_tu
 // Real nvcc host-split check (CPU execution only; no GPU kernels launched):
 //   g++ -std=c++17 -O2 -DLF_GRAD_OF3_LOSS_HOST=1 -I. -Igrad -c grad/of3loss_host.cpp -o /tmp/of3loss_host.o
-//   nvcc -std=c++17 -O2 -arch=sm_89 -DLF_GRAD_OF3_LOSS_HOST=1 -I. -Igrad -x cu grad/of3loss_host_tu_parity_test.cpp /tmp/of3loss_host.o -o /tmp/of3loss_cu_split
+//   nvcc -std=c++17 -O2 -arch=sm_89 -DLF_GRAD_OF3_LOSS_HOST=1 -I. -Igrad -x cu -c grad/of3loss_host_tu_parity_test.cpp -o /tmp/of3loss_cu_split.o
+//   nvcc -arch=sm_89 /tmp/of3loss_cu_split.o /tmp/of3loss_host.o -o /tmp/of3loss_cu_split
 #include "of3loss.h"
 
 #include <algorithm>

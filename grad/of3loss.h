@@ -2820,12 +2820,60 @@ inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& f, c
 
 // With a host object, only that translation unit sees the ISA-specific
 // implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST
+namespace detail {
+template <class R>
+static inline double crossEntropyScalar(const R* lg, int K, int bin, double scale, double* g) {
+  if (K <= 0 || bin < 0 || bin >= K) return 0;
+  if (K <= 128) {
+    double ex[128];
+    double mx = (double)lg[0];
+    for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+    double other = 0;
+    for (int k = 0; k < bin; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
+    }
+    for (int k = bin + 1; k < K; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
+    }
+    const double target = (double)lg[bin] - mx;
+    if (target != 0) ex[bin] = std::exp(target);
+    const double z = (target == 0 ? 1.0 : ex[bin]) + other;
+    if (g) {
+      ex[bin] = -other;
+      for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
+    }
+    return target == 0 ? std::log1p(other) : std::log(z) - target;
+  }
+  double mx = (double)lg[0];
+  for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  double other = 0;
+  for (int k = 0; k < K; ++k) if (k != bin) other += std::exp((double)lg[k] - mx);
+  const double target = (double)lg[bin] - mx, z = std::exp(target) + other;
+  if (g) for (int k = 0; k < K; ++k)
+    g[k] += scale * ((k == bin ? -other : std::exp((double)lg[k] - mx)) / z);
+  return target == 0 ? std::log1p(other) : std::log(z) - target;
+}
+double crossEntropyHost(const float* lg, int K, int bin, double scale, double* g);
+double crossEntropyHost(const double* lg, int K, int bin, double scale, double* g);
+}  // namespace detail
+
+// cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
+template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::crossEntropyHost(lg, K, bin, scale, g);
+  } else {
+    return detail::crossEntropyScalar(lg, K, bin, scale, g);
+  }
+}
+#endif
+
 #if defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST && !defined(LF_GRAD_OF3_LOSS_HOST_IMPL)
 namespace detail {
 const char* simdTier() noexcept;
 const char* expSimdTier() noexcept;
-double crossEntropyHost(const float* lg, int K, int bin, double scale, double* g);
-double crossEntropyHost(const double* lg, int K, int bin, double scale, double* g);
 }  // namespace detail
 
 Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
@@ -2834,43 +2882,6 @@ Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, const std
                         const std::function<double(double, std::vector<double>*)>& smoothLddt = {},
                         const std::vector<double>* lossAtom = nullptr);
 double lddt(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm);
-template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
-  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
-    return detail::crossEntropyHost(lg, K, bin, scale, g);
-  } else {
-    if (K <= 0 || bin < 0 || bin >= K) return 0;
-    if (K <= 128) {
-      double ex[128];
-      double mx = (double)lg[0];
-      for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-      double other = 0;
-      for (int k = 0; k < bin; ++k) {
-        ex[k] = std::exp((double)lg[k] - mx);
-        other += ex[k];
-      }
-      for (int k = bin + 1; k < K; ++k) {
-        ex[k] = std::exp((double)lg[k] - mx);
-        other += ex[k];
-      }
-      const double target = (double)lg[bin] - mx;
-      if (target != 0) ex[bin] = std::exp(target);
-      const double z = (target == 0 ? 1.0 : ex[bin]) + other;
-      if (g) {
-        ex[bin] = -other;
-        for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
-      }
-      return target == 0 ? std::log1p(other) : std::log(z) - target;
-    }
-    double mx = (double)lg[0];
-    for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
-    double other = 0;
-    for (int k = 0; k < K; ++k) if (k != bin) other += std::exp((double)lg[k] - mx);
-    const double target = (double)lg[bin] - mx, z = std::exp(target) + other;
-    if (g) for (int k = 0; k < K; ++k)
-      g[k] += scale * ((k == bin ? -other : std::exp((double)lg[k] - mx)) / z);
-    return target == 0 ? std::log1p(other) : std::log(z) - target;
-  }
-}
 template <class R>
 double distogramLoss(const Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
                      const R* logits, int K, double scale, double* g);
@@ -3492,7 +3503,8 @@ OF3_LOSS_API double lddt(const Layout& L, const std::vector<double>& x, const st
 }
 
 // cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
-template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
+namespace detail {
+template <class R> static inline double crossEntropyImpl(const R* lg, int K, int bin, double scale, double* g) {
   if (K <= 0 || bin < 0 || bin >= K) return 0;
   // Keep the other bins separate: when the target dominates, z can round to 1 and p_target - 1 to 0.
   if (K <= 128) {
@@ -3502,17 +3514,17 @@ template <class R> inline double crossEntropy(const R* lg, int K, int bin, doubl
     bool simdDone = false;
 #if OF3_ZIV_EXP_OK && !defined(__CUDACC__)
     if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
-      const int mode = detail::hwSimdExpMode();
-      if (mode > 0 && K >= 4 && detail::isRoundNearest()) {
+      const int mode = hwSimdExpMode();
+      if (mode > 0 && K >= 4 && isRoundNearest()) {
 #if OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__)
         if (mode == 2 && K >= 8) {
-          mx = detail::fillExpAvx512(lg, K, ex);
+          mx = fillExpAvx512(lg, K, ex);
           simdDone = true;
         }
 #endif
 #if OF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
         if (!simdDone) {
-          mx = detail::fillExpAvx2Fma(lg, K, ex);
+          mx = fillExpAvx2Fma(lg, K, ex);
           simdDone = true;
         }
 #endif
@@ -3556,14 +3568,21 @@ template <class R> inline double crossEntropy(const R* lg, int K, int bin, doubl
   return target == 0 ? std::log1p(other) : std::log(z) - target;
 }
 
-namespace detail {
+#if defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST
 OF3_LOSS_API double crossEntropyHost(const float* lg, int K, int bin, double scale, double* g) {
-  return crossEntropy<float>(lg, K, bin, scale, g);
+  return crossEntropyImpl<float>(lg, K, bin, scale, g);
 }
 OF3_LOSS_API double crossEntropyHost(const double* lg, int K, int bin, double scale, double* g) {
-  return crossEntropy<double>(lg, K, bin, scale, g);
+  return crossEntropyImpl<double>(lg, K, bin, scale, g);
 }
+#endif
 }  // namespace detail
+
+#if !(defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST)
+template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
+  return detail::crossEntropyImpl(lg, K, bin, scale, g);
+}
+#endif
 
 // distogram: logits [n * n * K] (K 64), gradient * scale into g [n * n * K]
 template <class R> OF3_LOSS_API double distogramLoss(const Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
@@ -3595,7 +3614,7 @@ template <class R> OF3_LOSS_API double distogramLoss(const Layout& L, const std:
         const int bin = nearestBin(std::sqrt(d2), 2, 22, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -3651,7 +3670,7 @@ template <class R> OF3_LOSS_API double plddtLoss(const Layout& L, const std::vec
         const double lddtVal = acc / den32(cnt);
         const int bin = nearestBin(lddtVal, 0, 1, K);
         if (bin < 0) continue;
-        part += crossEntropy(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
+        part += detail::crossEntropyImpl(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
       }
       return part;
     });
@@ -3685,7 +3704,7 @@ template <class R> OF3_LOSS_API double plddtLoss(const Layout& L, const std::vec
       const double lddtVal = (0.25 * (double)q4Arr[i]) / den32((double)cntArr[i]);
       const int bin = nearestBin(lddtVal, 0, 1, K);
       if (bin < 0) continue;
-      part += crossEntropy(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
+      part += detail::crossEntropyImpl(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
     }
     return part;
   });
@@ -3731,7 +3750,7 @@ template <class R> OF3_LOSS_API double pdeLoss(const Layout& L, const std::vecto
         const int bin = nearestBin(std::fabs(dp - dg), 0, 32, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -3783,7 +3802,7 @@ template <class R> OF3_LOSS_API double paeLoss(const Layout& L, const std::vecto
         const int bin = nearestBin(e, 0, 32, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -3799,7 +3818,7 @@ template <class R> OF3_LOSS_API double resolvedLoss(const Layout& L, const std::
   double sum = 0, cnt = 0;
   for (size_t i = 0; i < A; ++i) cnt += L.exists[i] != 0;
   for (size_t i = 0; i < A; ++i)
-    if (L.exists[i]) sum += crossEntropy(logits + L.headRow(i) * 2, 2, gm[i] > 0, scale / den32(cnt), g ? g + L.headRow(i) * 2 : nullptr);
+    if (L.exists[i]) sum += detail::crossEntropyImpl(logits + L.headRow(i) * 2, 2, gm[i] > 0, scale / den32(cnt), g ? g + L.headRow(i) * 2 : nullptr);
   return sum / den32(cnt);
 }
 
