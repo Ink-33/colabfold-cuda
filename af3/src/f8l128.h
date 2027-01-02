@@ -9,13 +9,22 @@
 #ifndef LF_F8L128_SM12
 #define LF_F8L128_SM12 1
 #endif
-// Opt-in 1-CTA/SM RR=4 (512 threads = 16 warps/SM, 64 KB SMEM, 0 B spills, 0-ULP bit-exact):
+// 1-CTA/SM RR=4 (512 threads = 16 warps/SM, 64 KB SMEM, 0 B spills, 0-ULP bit-exact):
 // halves Bias reads (16 KB shared across 4 rows vs 2) and cuts cp.async issue count 6 -> 4/thread.
+// 0 off, 1 opt in on any sm_120 (MIN_N=500), 2 automatic on the measured 188-SM part (MIN_N=800,
+// filling the 800..992 gap below RR6's 993 floor while avoiding the L=700 wave-tail dip).
 #ifndef LF_F8L128_RR4_SM12
-#define LF_F8L128_RR4_SM12 0
+#define LF_F8L128_RR4_SM12 2
+#endif
+#if LF_F8L128_RR4_SM12 < 0 || LF_F8L128_RR4_SM12 > 2
+#error "LF_F8L128_RR4_SM12 must be 0, 1 or 2"
 #endif
 #ifndef LF_F8L128_RR4_MIN_N
+#if LF_F8L128_RR4_SM12 == 2
+#define LF_F8L128_RR4_MIN_N 800
+#else
 #define LF_F8L128_RR4_MIN_N 500
+#endif
 #endif
 // Six rows per CTA (384 threads, 80 KB shared). RDK's warm comparison
 // on RTX PRO 6000 won at all 11 lengths tested from 993 through 1400.
