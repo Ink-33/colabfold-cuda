@@ -1088,15 +1088,16 @@ static bool prepKernelRR4(const void* fn, size_t maxSmem) {
 
 bool readyRR4() {
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
-  int dev = 0, maj = 0, min = 0, maxSmem = 0;
+  int dev = 0, maj = 0, min = 0, sms = 0, maxSmem = 0;
   if (cudaGetDevice(&dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
       cudaDeviceGetAttribute(&maxSmem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
-  if (maj != 12 || min != 0 || (size_t)maxSmem < SMEM_RR4) return false;
+  if (maj != 12 || min != 0 || (LF_F8L128_RR4_SM12 == 2 && sms != 188) || (size_t)maxSmem < SMEM_RR4) return false;
   return prepKernelRR4((const void*)flash8L128RR4Sm12K<false, true,  true>,  (size_t)maxSmem) &&
          prepKernelRR4((const void*)flash8L128RR4Sm12K<true,  true,  true>,  (size_t)maxSmem) &&
          prepKernelRR4((const void*)flash8L128RR4Sm12K<false, false, true>,  (size_t)maxSmem) &&
