@@ -13,6 +13,7 @@
 #include "../../cpp/featurise/standalone_api.h"
 #include "sampler_pdb.cuh"
 #include "../../cpp/af3/src/scores.cuh"
+#include "ofold_host.h"
 
 namespace ofo {
 
@@ -126,8 +127,13 @@ inline Ctx buildCtx(const Host& h, std::vector<void*>& owned) {
     const int cat = CLASS_MONOMER[best];
     mod[t] = cat == 1 ? 0 : cat == 3 ? 1 : cat == 2 ? 2 : 3;
   }
+#if LF_OFOLD_FAST_HOST
+  std::vector<float> tokMask(T), tokFeat((size_t)T * h.FT, 0);
+  std::vector<int> modSafe(T);
+#else
   std::vector<float> tokMask(T), tokFeat((size_t)T * h.FT, 0), pairMask((size_t)T * T), sameChain((size_t)T * T);
   std::vector<int> pairGroup((size_t)T * T), modSafe(T);
+#endif
   for (int t = 0; t < T; ++t) {
     tokMask[t] = h.tokMask[t] ? 1.f : 0.f; modSafe[t] = h.tokMask[t] ? mod[t] : 0;
     if (h.tokMask[t]) std::copy(h.tokFeat.begin() + (size_t)t * h.FT, h.tokFeat.begin() + (size_t)(t + 1) * h.FT, tokFeat.begin() + (size_t)t * h.FT);
@@ -145,6 +151,24 @@ inline Ctx buildCtx(const Host& h, std::vector<void*>& owned) {
 #endif
   c.chainFloorMask = spatt::computeChainFloorMask(h.chain.data(), T);
 #endif
+#if LF_OFOLD_FAST_HOST
+  const size_t P = (size_t)T * (size_t)T;
+  c.tokMask = keep(put(tokMask)); c.tokFeat = keep(put(tokFeat));
+  {
+    host::PodBuf<float> fplane(P);
+    host::fillPairMask(tokMask.data(), T, fplane.data());
+    c.pairMask = keep(put(fplane));
+#if LF_OFOLD_FLASH90
+    c.allTokLive = ofo::flash90_policy::computeAllTokLive(h.tokMask.data(), T);
+#endif
+    host::fillSameChainMask(tokMask.data(), h.chain.data(), T, fplane.data());
+    c.sameChainMask = keep(put(fplane));
+  }
+  host::PodBuf<int> bk((size_t)4 * P);
+  host::fillPairGroup(modSafe.data(), h.chain.data(), T, bk.data());
+  c.pairGroup = keep(put(bk.prefix(P)));
+  c.tokGroup = keep(put(mod));
+#else
   for (int i = 0; i < T; ++i) for (int j = 0; j < T; ++j) {
     const size_t q = (size_t)i * T + j;
     pairMask[q] = tokMask[i] * tokMask[j];
@@ -157,6 +181,7 @@ inline Ctx buildCtx(const Host& h, std::vector<void*>& owned) {
   c.allTokLive = ofo::flash90_policy::computeAllTokLive(h.tokMask.data(), T);
 #endif
   c.sameChainMask = keep(put(sameChain)); c.pairGroup = keep(put(pairGroup)); c.tokGroup = keep(put(mod));
+#endif
   c.queryTok = keep(put(ids)); c.bonds = keep(put(h.bonds)); c.repAtom = keep(put(h.rep));
   // the polymer mask: token mask and no live non-polymer atom
   std::vector<int> nonPoly(T, 0);
@@ -171,6 +196,12 @@ inline Ctx buildCtx(const Host& h, std::vector<void*>& owned) {
   list.resize(A); { std::vector<int> cur(start.begin(), start.end() - 1); for (int a = 0; a < A; ++a) list[cur[h.atomTok[a]]++] = a; }
   c.tokStart = keep(put(start)); c.tokList = keep(put(list));
   // relative position buckets
+#if LF_OFOLD_FAST_HOST
+  host::fillRelativeBuckets(h.chain.data(), h.resIdx.data(), h.entity.data(), h.tokIdx.data(), h.sym.data(),
+                            h.cyc.empty() ? nullptr : h.cyc.data(), h.cyc.size(), T, bk.data());
+  c.buckets = keep(put(bk));
+  bk.reset();
+#else
   std::vector<int> bk((size_t)4 * T * T);
   const size_t P = (size_t)T * T;
   for (int i = 0; i < T; ++i) for (int j = 0; j < T; ++j) {
@@ -185,6 +216,7 @@ inline Ctx buildCtx(const Host& h, std::vector<void*>& owned) {
     bk[q] = sc ? r : 65; bk[P + q] = sc && sr ? tt : 65; bk[2 * P + q] = se ? 1 : 0; bk[3 * P + q] = se ? cc : 5;
   }
   c.buckets = keep(put(bk));
+#endif
   // windows: routing, key indices, local geometry
   std::vector<int> atype(A), achain(A); std::vector<char> avalid(A), avail(A);
   for (int a = 0; a < A; ++a) {
@@ -644,6 +676,13 @@ inline std::vector<std::string> ofoldMatrixText(const std::vector<float>& m, con
 // <stem>_confidences.json and <stem>_summary_confidences.json, the layout the af3 port writes (sampler.cuh writeConfidences)
 inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, const OfoldOut& o, const OfoldScores& r) {
   const std::string stem = stemOf(pdbPath);
+#if LF_OFOLD_FAST_HOST
+  host::writeOfoldConfidencesFast(
+      stem, h, o, r,
+      [](const std::vector<float>& m, const std::vector<int>& ord) { return ofoldMatrixText(m, ord); },
+      [](const std::string& p) { return openOut(p, "w"); },
+      [](FILE* f, const std::string& p) { closeOut(f, p); });
+#else
   const int T = h.T;
   std::vector<int> order; for (auto& v : o.ref.get("tokens")->arr) order.push_back((int)v.num);
   auto& ids = o.ref.get("token_chain_ids")->arr; auto& res = o.ref.get("token_res_ids")->arr;
@@ -703,6 +742,7 @@ inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, con
   f = openOut(stem + "_summary_confidences.json", "w");
   fwrite(s.data(), 1, s.size(), f);
   closeOut(f, stem + "_summary_confidences.json");
+#endif
 }
 
 }  // namespace ofo
