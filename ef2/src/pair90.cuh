@@ -3580,9 +3580,28 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+#if LF_EF2_LN_EXACT
+  if constexpr (FAST_LN) {
+    if (tid < CZ / 2) {
+      reinterpret_cast<float4*>(sGi)[tid] = make_float4(p.gi[2 * tid], p.gi[2 * tid + 1], 16.f * p.bi[2 * tid], 16.f * p.bi[2 * tid + 1]);
+      if constexpr (P8) {
+        reinterpret_cast<float4*>(sGo)[tid] = make_float4(p.go[2 * tid], p.go[2 * tid + 1], p.cnScale * p.bo[2 * tid], p.cnScale * p.bo[2 * tid + 1]);
+      }
+    }
+    for (int i = tid; i < CZ; i += NTHR) {
+      if constexpr (!P8) { sGo[i] = p.go[i]; sBo[i] = p.bo[i]; }
+      sGt[i] = p.gt[i]; sBt[i] = 16.f * p.bt[i];
+    }
+  } else {
+    for (int i = tid; i < CZ; i += NTHR) {
+      sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; sGo[i] = p.go[i]; sBo[i] = p.bo[i]; sGt[i] = p.gt[i]; sBt[i] = p.bt[i];
+    }
+  }
+#else
   for (int i = tid; i < CZ; i += NTHR) {
     sGi[i] = p.gi[i]; sBi[i] = p.bi[i]; sGo[i] = p.go[i]; sBo[i] = p.bo[i]; sGt[i] = p.gt[i]; sBt[i] = p.bt[i];
   }
+#endif
   if (tid == 0) {
     if constexpr (EARLY_X) mbar_init(xRead, 1);
     else if constexpr (BORROW_X) mbar_init(xRead, 4 * NCWG);
@@ -4003,10 +4022,17 @@ __global__ void __launch_bounds__(NTHR, 1) triOutTrans90K(const __grid_constant_
           const int off = (k / ROWS) * 8;
           uint32_t lo8, hi8;
           if constexpr (FAST_LN) {
+#if LF_EF2_LN_EXACT
+            lo8 = cvt_e4m3x2_f32(fmaf((v[k][0] - mean[k]) * r[k], gm[off + 0], bt[off + 0]), fmaf((v[k][1] - mean[k]) * r[k], gm[off + 1], bt[off + 1])) |
+                 (cvt_e4m3x2_f32(fmaf((v[k][2] - mean[k]) * r[k], gm[off + 2], bt[off + 2]), fmaf((v[k][3] - mean[k]) * r[k], gm[off + 3], bt[off + 3])) << 16);
+            hi8 = cvt_e4m3x2_f32(fmaf((v[k][4] - mean[k]) * r[k], gm[off + 4], bt[off + 4]), fmaf((v[k][5] - mean[k]) * r[k], gm[off + 5], bt[off + 5])) |
+                 (cvt_e4m3x2_f32(fmaf((v[k][6] - mean[k]) * r[k], gm[off + 6], bt[off + 6]), fmaf((v[k][7] - mean[k]) * r[k], gm[off + 7], bt[off + 7])) << 16);
+#else
             lo8 = cvt_e4m3x2_f32(fmaf((v[k][0] - mean[k]) * r[k], gm[off + 0], 16.f * bt[off + 0]), fmaf((v[k][1] - mean[k]) * r[k], gm[off + 1], 16.f * bt[off + 1])) |
                  (cvt_e4m3x2_f32(fmaf((v[k][2] - mean[k]) * r[k], gm[off + 2], 16.f * bt[off + 2]), fmaf((v[k][3] - mean[k]) * r[k], gm[off + 3], 16.f * bt[off + 3])) << 16);
             hi8 = cvt_e4m3x2_f32(fmaf((v[k][4] - mean[k]) * r[k], gm[off + 4], 16.f * bt[off + 4]), fmaf((v[k][5] - mean[k]) * r[k], gm[off + 5], 16.f * bt[off + 5])) |
                  (cvt_e4m3x2_f32(fmaf((v[k][6] - mean[k]) * r[k], gm[off + 6], 16.f * bt[off + 6]), fmaf((v[k][7] - mean[k]) * r[k], gm[off + 7], 16.f * bt[off + 7])) << 16);
+#endif
           } else {
             const uint32_t h0 = pack_h2(fmaf((v[k][0] - mean[k]) * r[k], gm[off + 0], bt[off + 0]), fmaf((v[k][1] - mean[k]) * r[k], gm[off + 1], bt[off + 1]));
             const uint32_t h1 = pack_h2(fmaf((v[k][2] - mean[k]) * r[k], gm[off + 2], bt[off + 2]), fmaf((v[k][3] - mean[k]) * r[k], gm[off + 3], bt[off + 3]));
@@ -4432,11 +4458,27 @@ __global__ void __launch_bounds__(NTHR, 1) triOutIn90K(const __grid_constant__ P
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wg = __shfl_sync(0xffffffffu, tid >> 7, 0);
   const int nIter = (p.num_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
+#if LF_EF2_LN_EXACT
+  if constexpr (FAST_LN) {
+    if (tid < CZ / 2) {
+      reinterpret_cast<float4*>(sGi)[tid]  = make_float4(p.gi[2 * tid],  p.gi[2 * tid + 1],  16.f * p.bi[2 * tid],       16.f * p.bi[2 * tid + 1]);
+      reinterpret_cast<float4*>(sGo)[tid]  = make_float4(p.go[2 * tid],  p.go[2 * tid + 1],  p.cnScale * p.bo[2 * tid],  p.cnScale * p.bo[2 * tid + 1]);
+      reinterpret_cast<float4*>(sGin)[tid] = make_float4(p.gin[2 * tid], p.gin[2 * tid + 1], p.lnScale * p.bin[2 * tid], p.lnScale * p.bin[2 * tid + 1]);
+    }
+  } else {
+    for (int i = tid; i < CZ; i += NTHR) {
+      sGi[i] = p.gi[i]; sBi[i] = p.bi[i];
+      sGo[i] = p.go[i]; sBo[i] = p.bo[i];
+      sGin[i] = p.gin[i]; sBin[i] = p.bin[i];
+    }
+  }
+#else
   for (int i = tid; i < CZ; i += NTHR) {
     sGi[i] = p.gi[i]; sBi[i] = p.bi[i];
     sGo[i] = p.go[i]; sBo[i] = p.bo[i];
     sGin[i] = p.gin[i]; sBin[i] = p.bin[i];
   }
+#endif
   if (tid == 0) {
     mbar_init(zFull, 1); mbar_init(zEmpty, 4 * NCWG);
     mbar_init(xFull, 1); mbar_init(xEmpty, 4 * NCWG);
