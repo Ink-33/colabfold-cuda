@@ -2990,8 +2990,8 @@ L40S and RTX PRO 6000: 28 of 28. Two H100s together: 42 of 42. `cf-msap`, `cf-pl
 as before there, on an L40S and on an RTX PRO 6000. Programs built for chosen models against the full program: 100 of 100 on H100, A10, L40S and RTX PRO 6000, 96 of 96
 on the A100. BioEmu-2 and ESMFold2 on the A100 fold a long, a short and a long input again in one process, also after a job that failed, as Batch 85
 does. `cf-mfold` gives the same contacts and score files in 7 of 7 settings. The eight rows that looked slower in the quick cold timing were timed
-again warm, back to back, in both orders, on two H100s and an RTX PRO 6000: none is more than 0.7% slower. The four-row kernel of #2454 is
-automatic on the 450 W Workstation edition alone, so it does not run in these tests; an earlier test that asked for it gave the same files in 48 of 48.
+again warm, back to back, in both orders, on two H100s and an RTX PRO 6000: none is more than 0.7% slower. The two- and three-row kernels of #2454 are
+automatic on the 450 W Workstation edition alone, so they do not run in these tests; an earlier test that asked for them gave the same files in 48 of 48.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
