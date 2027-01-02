@@ -36,6 +36,10 @@ __device__ __forceinline__ void mma(float (&d)[128], uint64_t a, uint64_t b) {
 }
 #endif
 
+// The sum rounded to half as the separate projection's was, and kept in fp32 where half would make it infinite (from 65,520): a deep,
+// strongly aligned 724-residue chain reached it in the last MSA block, and one infinite pair value turned the whole fold into NaN.
+T90_DEVI float half_or_wide(float x) { return fabsf(x) < 65520.f ? __half2float(__float2half_rn(x)) : x; }
+
 // Two i rows x 64 j positions x 256 output channels. At each step TMA
 // gathers 32 adjacent halves per j directly from P[i, c, j, e] for one c.
 constexpr int SLOT = 24576, ST = 6, SMEM = ST * SLOT + 65536 + 256;
@@ -126,8 +130,8 @@ __global__ void __launch_bounds__(384, 1) project(const __grid_constant__ Params
 #pragma unroll
       for (int l = 0; l < 2; ++l) {
         const int m = 2 * u + l;
-        const float ax = __half2float(__float2half_rn(d[8 * h + 2 * m]));
-        const float ay = __half2float(__float2half_rn(d[8 * h + 2 * m + 1]));
+        const float ax = half_or_wide(d[8 * h + 2 * m]);
+        const float ay = half_or_wide(d[8 * h + 2 * m + 1]);
         v[m] = pack_bf16(bflo(v[m]) + (ax * p.scale + bias.x) * inv[l], bfhi(v[m]) + (ay * p.scale + bias.y) * inv[l]);
       }
     }
