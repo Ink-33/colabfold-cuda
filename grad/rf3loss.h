@@ -41,6 +41,7 @@
 #endif
 #define RF3_PLDDT_GRID_SIMD_DISPATCH 1
 #define RF3_PLDDT_GRID_DISPATCH_QUERY 1
+#define RF3_LOSS_HOST_FULL 1
 #if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST && !defined(LF_GRAD_RF3_PLDDT_HOST_IMPL)
 #define RF3_PLDDT_HOST_DECL_ONLY 1
 #else
@@ -250,6 +251,7 @@ static inline int ctz64(uint64_t m) noexcept {
   return __builtin_ctzll(m);
 #endif
 }
+#if !RF3_PLDDT_HOST_DECL_ONLY
 alignas(64) static constexpr double EXP_T_HI[128] = {
   1.00000000000000000e+00, 1.00542990111280273e+00, 1.01088928605170048e+00, 1.01637831491095310e+00,
   1.02189714865411663e+00, 1.02744594911876375e+00, 1.03302487902122841e+00, 1.03863410196137873e+00,
@@ -545,6 +547,7 @@ static inline double fillExpAvx2Fma(const R* __restrict__ lg, int K_arg, double*
   return mx;
 }
 #endif
+#endif  // !RF3_PLDDT_HOST_DECL_ONLY
 
 #if RF3_PLDDT_HOST_DECL_ONLY
 // With a host object (grad/rf3loss_host.cpp), only that translation unit compiles the
@@ -553,6 +556,7 @@ int& plddtGridSimdOverride() noexcept;
 int plddtGridHwMode() noexcept;
 int plddtGridActiveMode() noexcept;
 const char* plddtGridDispatchName() noexcept;
+int hwSimdExpModeHost() noexcept;
 #else
 static inline float distSq3F(float ex, float ey, float ez) noexcept {
   return ex * ex + ey * ey + ez * ez;
@@ -1204,7 +1208,8 @@ static inline void dispatchPlddtGridWorker(
 }
 #endif  // !RF3_PLDDT_HOST_DECL_ONLY
 
-static inline int hwSimdExpMode() noexcept {
+#if !RF3_PLDDT_HOST_DECL_ONLY
+static inline int hwSimdExpModeImpl() noexcept {
 #if RF3_ZIV_EXP_OK && !defined(__CUDACC__)
 #if defined(__AVX512F__)
   return 2;
@@ -1224,11 +1229,23 @@ static inline int hwSimdExpMode() noexcept {
   return 0;
 #endif
 }
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+int hwSimdExpModeHost() noexcept;
+#endif
+#endif  // !RF3_PLDDT_HOST_DECL_ONLY
+
+static inline int hwSimdExpMode() noexcept {
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+  return hwSimdExpModeHost();
+#else
+  return hwSimdExpModeImpl();
+#endif
+}
 
 // 0-ULP bit-identical crossEntropy using Ziv-guarded SIMD exp(double) and branchless auto-vectorized grad updates.
 // Internal linkage avoids mixed nvcc/host-C++ ODR conflicts when __CUDACC__ and host TUs both instantiate <R, 0>.
 template <class R, int K_FIXED = 0>
-static inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
+static inline double crossEntropyFastImpl(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
   const int K = K_FIXED > 0 ? K_FIXED : K_arg;
   if (K <= 0 || bin < 0 || bin >= K) return 0;
   if (K == 2) {
@@ -1259,9 +1276,9 @@ static inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int b
   alignas(64) double ex[128];
   double mx = (double)lg[0];
 
-#if RF3_ZIV_EXP_OK && !defined(__CUDACC__) && \
+#if RF3_ZIV_EXP_OK && !defined(__CUDACC__) && !RF3_PLDDT_HOST_DECL_ONLY && \
     (RF3_X86_RUNTIME_AVX512 || RF3_X86_RUNTIME_AVX2 || defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__)))
-  const int mode = isRoundNearest() ? hwSimdExpMode() : 0;
+  const int mode = isRoundNearest() ? hwSimdExpModeImpl() : 0;
 #if RF3_X86_RUNTIME_AVX512 || defined(__AVX512F__)
   if (mode == 2) {
     mx = fillExpAvx512<R, K_FIXED>(lg, K, ex);
@@ -1276,7 +1293,7 @@ static inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int b
     for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
     for (int k = 0; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
   }
-#elif RF3_ZIV_EXP_OK && defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
+#elif RF3_ZIV_EXP_OK && defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__) && !RF3_PLDDT_HOST_DECL_ONLY
   if (std::fegetround() != FE_TONEAREST) {
     for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
     for (int k = 0; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
@@ -1412,10 +1429,26 @@ static inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int b
   }
 }
 
-}  // namespace detail
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+double crossEntropyFastHost(const float* lg, int K, int bin, double scale, double* g);
+double crossEntropyFastHost(const double* lg, int K, int bin, double scale, double* g);
+#endif
 
-template <class R> inline double distogramLoss(const of3::Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
-                                               const R* logits, int K, double scale, double* g) {
+template <class R, int K_FIXED = 0>
+static inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return crossEntropyFastHost(lg, K_FIXED > 0 ? K_FIXED : K_arg, bin, scale, g);
+  } else {
+    return crossEntropyFastImpl<R, K_FIXED>(lg, K_arg, bin, scale, g);
+  }
+#else
+  return crossEntropyFastImpl<R, K_FIXED>(lg, K_arg, bin, scale, g);
+#endif
+}
+
+template <class R> static inline double distogramLossImpl(const of3::Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
+                                                          const R* logits, int K, double scale, double* g) {
   if (K != 65) { fprintf(stderr, "rf3::distogramLoss: RF3's head has 65 bins, this one %d\n", K); exit(1); }
   if (L.n <= 0) return 0.0;
   std::vector<int> ri; std::vector<char> ok; of3::reps(L, gm, ri, ok);
@@ -1463,7 +1496,7 @@ template <class R> inline double distogramLoss(const of3::Layout& L, const std::
         const double ex = xi - pRx[v], ey = yi - pRy[v], ez = zi - pRz[v];
         const double d = std::sqrt(ex * ex + ey * ey + ez * ez);
         const size_t ij = rowBase + (size_t)okIdx[v];
-        sum += detail::crossEntropyFast<R, 65>(logits + ij * 65, 65, binOfDist(d), sc, g ? g + ij * 65 : nullptr);
+        sum += detail::crossEntropyFastImpl<R, 65>(logits + ij * 65, 65, binOfDist(d), sc, g ? g + ij * 65 : nullptr);
       }
     }
     return sum / den;
@@ -1481,13 +1514,34 @@ template <class R> inline double distogramLoss(const of3::Layout& L, const std::
         const double ex = xi - pRx[v], ey = yi - pRy[v], ez = zi - pRz[v];
         const double d = std::sqrt(ex * ex + ey * ey + ez * ez);
         const size_t ij = rowBase + (size_t)okIdx[v];
-        ceRow[v] = detail::crossEntropyFast<R, 65>(logits + ij * 65, 65, binOfDist(d), sc, g ? g + ij * 65 : nullptr);
+        ceRow[v] = detail::crossEntropyFastImpl<R, 65>(logits + ij * 65, 65, binOfDist(d), sc, g ? g + ij * 65 : nullptr);
       }
     }
   });
   double sum = 0;
   for (size_t uv = 0; uv < M * M; ++uv) sum += ceBuf[uv];
   return sum / den;
+}
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+double distogramLossHost(const of3::Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
+                         const float* logits, int K, double scale, double* g);
+double distogramLossHost(const of3::Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
+                         const double* logits, int K, double scale, double* g);
+#endif
+
+}  // namespace detail
+
+template <class R> inline double distogramLoss(const of3::Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
+                                               const R* logits, int K, double scale, double* g) {
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::distogramLossHost(L, xt, gm, logits, K, scale, g);
+  } else {
+    return detail::distogramLossImpl(L, xt, gm, logits, K, scale, g);
+  }
+#else
+  return detail::distogramLossImpl(L, xt, gm, logits, K, scale, g);
+#endif
 }
 
 // the start the noise is added to (atomworks' featurize_unresolved_residues.py, RF3's pipeline): an unresolved atom of
@@ -2213,8 +2267,8 @@ template <class R> RF3_PLDDT_API double plddtLoss(const of3::Layout& L, const st
       const double num = 0.25 * (double)q4Atom[a], cnt = (double)cntAtom[a];
       const int bin = binTab((float)num / ((float)cnt + 1e-6f));
       const size_t hr = L.headRow(live[a]);
-      part += K == 50 ? detail::crossEntropyFast<R, 50>(logits + hr * 50, 50, bin, sc, g ? g + hr * 50 : nullptr)
-                      : detail::crossEntropyFast(logits + hr * K, K, bin, sc, g ? g + hr * K : nullptr);
+      part += K == 50 ? detail::crossEntropyFastImpl<R, 50>(logits + hr * 50, 50, bin, sc, g ? g + hr * 50 : nullptr)
+                      : detail::crossEntropyFastImpl(logits + hr * K, K, bin, sc, g ? g + hr * K : nullptr);
     }
     return part;
   };
@@ -2231,7 +2285,8 @@ template <class R> RF3_PLDDT_API double plddtLoss(const of3::Layout& L, const st
 #endif  // RF3_PLDDT_HOST_DECL_ONLY
 
 // experimentally resolved: logits [atoms * 2] over every real atom
-template <class R> inline double resolvedLoss(const of3::Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g) {
+namespace detail {
+template <class R> static inline double resolvedLossImpl(const of3::Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g) {
   const size_t A = std::min({L.atoms(), L.exists.size(), gm.size()});
   size_t M = 0;
   for (size_t i = 0; i < A; ++i) M += (size_t)(L.exists[i] != 0);
@@ -2243,7 +2298,7 @@ template <class R> inline double resolvedLoss(const of3::Layout& L, const std::v
     for (size_t i = 0; i < A; ++i) {
       if (L.exists[i]) {
         const size_t hr = L.headRow(i) * 2;
-        sum += detail::crossEntropyFast<R, 2>(logits + hr, 2, gm[i] > 0 ? 1 : 0, sc, g ? g + hr : nullptr);
+        sum += detail::crossEntropyFastImpl<R, 2>(logits + hr, 2, gm[i] > 0 ? 1 : 0, sc, g ? g + hr : nullptr);
       }
     }
     return sum / den;
@@ -2256,17 +2311,35 @@ template <class R> inline double resolvedLoss(const of3::Layout& L, const std::v
     for (size_t u = u0; u < u1; ++u) {
       const size_t i = live[u];
       const size_t hr = L.headRow(i) * 2;
-      ceBuf[u] = detail::crossEntropyFast<R, 2>(logits + hr, 2, gm[i] > 0 ? 1 : 0, sc, g ? g + hr : nullptr);
+      ceBuf[u] = detail::crossEntropyFastImpl<R, 2>(logits + hr, 2, gm[i] > 0 ? 1 : 0, sc, g ? g + hr : nullptr);
     }
   });
   double sum = 0;
   for (size_t u = 0; u < M; ++u) sum += ceBuf[u];
   return sum / den;
 }
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+double resolvedLossHost(const of3::Layout& L, const std::vector<double>& gm, const float* logits, double scale, double* g);
+double resolvedLossHost(const of3::Layout& L, const std::vector<double>& gm, const double* logits, double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double resolvedLoss(const of3::Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g) {
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::resolvedLossHost(L, gm, logits, scale, g);
+  } else {
+    return detail::resolvedLossImpl(L, gm, logits, scale, g);
+  }
+#else
+  return detail::resolvedLossImpl(L, gm, logits, scale, g);
+#endif
+}
 
 // PDE: logits [n * n * K] over the representative atoms both resolved, the diagonal too
-template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
-                                         const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+namespace detail {
+template <class R> static inline double pdeLossImpl(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                                                    const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (L.n <= 0 || K <= 0) return 0.0;
   std::vector<int> ri; std::vector<char> ok; of3::reps(L, gm, ri, ok);
   std::vector<int> okIdx;
@@ -2306,8 +2379,8 @@ template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector
         const double gd = detail::safeNorm3(ex, ey, ez);
         const double pd = detail::safeNorm3(fx, fy, fz);
         const size_t ij = rowBase + (size_t)okIdx[v];
-        const double ce = detail::crossEntropyFast<R, 64>(logits + ij * 64, 64, binTab(std::fabs(gd - pd)),
-                                                          sc, g ? g + ij * 64 : nullptr);
+        const double ce = detail::crossEntropyFastImpl<R, 64>(logits + ij * 64, 64, binTab(std::fabs(gd - pd)),
+                                                              sc, g ? g + ij * 64 : nullptr);
         if (ceRow) ceRow[v] = ce;
         else *sumPtr += ce;
       }
@@ -2318,8 +2391,8 @@ template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector
         const double gd = detail::safeNorm3(ex, ey, ez);
         const double pd = detail::safeNorm3(fx, fy, fz);
         const size_t ij = rowBase + (size_t)okIdx[v];
-        const double ce = detail::crossEntropyFast(logits + ij * K, K, binTab(std::fabs(gd - pd)),
-                                                   sc, g ? g + ij * K : nullptr);
+        const double ce = detail::crossEntropyFastImpl(logits + ij * K, K, binTab(std::fabs(gd - pd)),
+                                                       sc, g ? g + ij * K : nullptr);
         if (ceRow) ceRow[v] = ce;
         else *sumPtr += ce;
       }
@@ -2339,6 +2412,26 @@ template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector
   double sum = 0;
   for (size_t uv = 0; uv < M * M; ++uv) sum += ceBuf[uv];
   return sum / den;
+}
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+double pdeLossHost(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const float* logits, int K, double scale, double* g);
+double pdeLossHost(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const double* logits, int K, double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                                         const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::pdeLossHost(L, x, xt, gm, logits, K, scale, g);
+  } else {
+    return detail::pdeLossImpl(L, x, xt, gm, logits, K, scale, g);
+  }
+#else
+  return detail::pdeLossImpl(L, x, xt, gm, logits, K, scale, g);
+#endif
 }
 
 // frames.py rigid_from_3_points (RF2's: Gram-Schmidt on C - CA and N - CA, then a turn about e3 that puts the N-CA-C
@@ -2399,8 +2492,9 @@ inline void rigidFrom3(const double* N, const double* Ca, const double* C, doubl
 // PAE: logits [n * n * K], i the frame token; token j's frame-slot-1 atom in frame i, R^T (x_j - x_mid), the error
 // sqrt(|e|^2 + 1e-4) between the prediction's and the truth's; a pair counts where i's three frame atoms and j's atom
 // are resolved
-template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
-                                         const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+namespace detail {
+template <class R> static inline double paeLossImpl(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
+                                                    const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (n <= 0 || K <= 0) return 0.0;
   // Exclude unusable frames and targets before counting pairs. A NaN error would land in bin zero.
   auto usable = [&](int a) { return detail::resolvedXYZ(a, gm, xt) && detail::finiteXYZ(x, (size_t)a); };
@@ -2465,14 +2559,14 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
     if (K == 64) {
       for (size_t v = 0; v < Mj; ++v) {
         const size_t ij = rowBase + (size_t)tjIdx[v];
-        const double ce = detail::crossEntropyFast<R, 64>(logits + ij * 64, 64, binTab(pairErr(v)), sc, g ? g + ij * 64 : nullptr);
+        const double ce = detail::crossEntropyFastImpl<R, 64>(logits + ij * 64, 64, binTab(pairErr(v)), sc, g ? g + ij * 64 : nullptr);
         if (ceRow) ceRow[v] = ce;
         else *sumPtr += ce;
       }
     } else {
       for (size_t v = 0; v < Mj; ++v) {
         const size_t ij = rowBase + (size_t)tjIdx[v];
-        const double ce = detail::crossEntropyFast(logits + ij * K, K, binTab(pairErr(v)), sc, g ? g + ij * K : nullptr);
+        const double ce = detail::crossEntropyFastImpl(logits + ij * K, K, binTab(pairErr(v)), sc, g ? g + ij * K : nullptr);
         if (ceRow) ceRow[v] = ce;
         else *sumPtr += ce;
       }
@@ -2492,6 +2586,26 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   double sum = 0;
   for (size_t uv = 0; uv < Mi * Mj; ++uv) sum += ceBuf[uv];
   return sum / den;
+}
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+double paeLossHost(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const float* logits, int K, double scale, double* g);
+double paeLossHost(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
+                   const std::vector<double>& gm, const double* logits, int K, double scale, double* g);
+#endif
+}  // namespace detail
+
+template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
+                                         const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::paeLossHost(F, n, x, xt, gm, logits, K, scale, g);
+  } else {
+    return detail::paeLossImpl(F, n, x, xt, gm, logits, K, scale, g);
+  }
+#else
+  return detail::paeLossImpl(F, n, x, xt, gm, logits, K, scale, g);
+#endif
 }
 
 }  // namespace rf3
