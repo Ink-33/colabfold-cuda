@@ -35,6 +35,7 @@ constexpr bool SPREAD_TILE_CG1 = (SPREAD_CG == 1);
 #include <stdexcept>
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) omm::fail("%s:%d %s: %s", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); } while (0)
+#define CKFFT(x) do { cufftResult r_ = (x); if (r_ != CUFFT_SUCCESS) omm::fail("%s:%d %s: cuFFT %d", __FILE__, __LINE__, #x, (int)r_); } while (0)
 
 namespace omm {
 
@@ -309,7 +310,7 @@ struct Nonbonded {
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0; bool tileless = false;   // (tileless: the spread without tiles, spreadDirect)
     int lcap = 0;   // a group's list room (PC.lcap): setSkins
-    void allocLists() { if (list) { CK(cudaFree(list)); CK(cudaFree(lexcl)); } const size_t m = prm.sorted ? 1 : (size_t)maxGroups * lcap; CK(cudaMalloc(&list, m * 4)); CK(cudaMalloc(&lexcl, m * sizeof(Mask))); CK(cudaMemset(list, 0, m * 4)); CK(cudaMemset(lexcl, 0, m * sizeof(Mask))); }
+    void allocLists() { if (list) { int* old = list; list = nullptr; CK(cudaFree(old)); } if (lexcl) { Mask* old = lexcl; lexcl = nullptr; CK(cudaFree(old)); } const size_t m = prm.sorted ? 1 : (size_t)maxGroups * lcap; CK(cudaMalloc(&list, m * 4)); CK(cudaMalloc(&lexcl, m * sizeof(Mask))); CK(cudaMemset(list, 0, m * 4)); CK(cudaMemset(lexcl, 0, m * sizeof(Mask))); }
     float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr; float4* brec = nullptr;   // a half skin an atom; by slot; the slots' build records (groupBoxes)
     double box[3] = {0, 0, 0}, off[3] = {0, 0, 0}, rc = 0, rcCoul = 0, eSelf = 0, eBg = 0, chi0 = 0;   // off: the triclinic box's b_x, c_x, c_y
@@ -994,7 +995,7 @@ struct Nonbonded {
         if (mesh) {
         if (!cleared) CK(cudaMemsetAsync(grid, 0, (size_t)ngrid * 4, sMesh));
         spread(grid, nullptr);
-        cufftSetStream(fwd, sMesh); cufftSetStream(inv_, sMesh);
+        CKFFT(cufftSetStream(fwd, sMesh)); CKFFT(cufftSetStream(inv_, sMesh));
         auto meshXform = [&](float* mg, cufftComplex* ms, const float* mG) {
 #if LF_OMM_MESH_C32
             if (sandwichOn) {
@@ -1006,10 +1007,10 @@ struct Nonbonded {
                 return;
             }
 #endif
-            cufftExecR2C(fwd, mg, ms);
+            CKFFT(cufftExecR2C(fwd, mg, ms));
             if (withEnergy) applyInfluence<true><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, mG, ms, energy);
             else applyInfluence<false><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, mG, ms, energy);
-            cufftExecC2R(inv_, ms, mg);
+            CKFFT(cufftExecC2R(inv_, ms, mg));
         };
         meshXform(grid, spec, G);
         if (prm.P == 5) interpolateForces<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
@@ -1091,10 +1092,10 @@ struct Nonbonded {
     template <int P> void meshD(double* g, double* G_, cufftDoubleComplex* sp, const float* wt, bool withEnergy) {
         CK(cudaMemsetAsync(g, 0, ngrid * 8, sMesh));
         spreadD<P><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, sposD, slotAtom, g, wt);
-        cufftExecD2Z(fwd, g, sp);
+        CKFFT(cufftExecD2Z(fwd, g, sp));
         if (withEnergy) applyInfluenceD<true><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, G_, sp, energy);
         else applyInfluenceD<false><<<(nspec + 255u) / 256u, 256, 0, sMesh>>>(nspec, G_, sp, energy);
-        cufftExecZ2D(inv_, sp, g);
+        CKFFT(cufftExecZ2D(inv_, sp, g));
         interpolateD<P><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, sposD, slotAtom, g, fslotD, wt);
     }
     void meshDP(double* g, double* G_, cufftDoubleComplex* sp, const float* wt, bool withEnergy) {
@@ -1109,7 +1110,7 @@ struct Nonbonded {
         CK(cudaEventRecord(evFork, st));
         CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
         if (mesh) {
-            cufftSetStream(fwd, sMesh); cufftSetStream(inv_, sMesh);
+            CKFFT(cufftSetStream(fwd, sMesh)); CKFFT(cufftSetStream(inv_, sMesh));
             meshDP(gridD, GD, specD, nullptr, withEnergy);
             if (prm.ljpme) meshDP(grid6D, G6D, spec6D, sc6, withEnergy);
         }

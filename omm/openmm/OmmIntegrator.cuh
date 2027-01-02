@@ -1288,7 +1288,7 @@ private:
         omm::Nonbonded* nb = shared->links[0]->nb; const bool dbl = nb->prm.dbl, mesh = nb->meshOn();
         const size_t fw = (size_t)nb->maxSlots * (dbl ? 8 : 4), g1 = mesh ? (size_t)nb->nspec * (dbl ? 2 : 1) : 0, gw = g1 * (nb->prm.ljpme ? 2 : 1);
         if (fw != baroFW || gw != baroGW) {   // (a new engine's sizes: the graphs holding the old were dropped with it)
-            if (baroF) CK(cudaFree(baroF)); if (baroG) CK(cudaFree(baroG)); baroG = nullptr;
+            baroFW = 0; baroGW = 0; if (baroF) { unsigned* old = baroF; baroF = nullptr; CK(cudaFree(old)); } if (baroG) { unsigned* old = baroG; baroG = nullptr; CK(cudaFree(old)); }
             CK(cudaMalloc(&baroF, fw * 4)); if (gw) CK(cudaMalloc(&baroG, gw * 4)); baroFW = fw; baroGW = gw;
         }
         const unsigned* F = dbl ? (const unsigned*)nb->fslotD : (const unsigned*)nb->fslot;
@@ -2242,7 +2242,7 @@ extern "C" __global__ void __launch_bounds__(128) ommPairFusedE(OMM_FUSED_ARGS) 
         if (nb.dualOn() && (nat.ljTab || std::any_of(nat.pairF.begin(), nat.pairF.end(), [](const Native::PairForce& P) { return P.fnDirect == nullptr; })))
             omm::fail("omm: dual-reach rcCoul cannot be combined with ljTab or list-based CustomNonbondedForce");
         if (nat.ljTab) {   // (the engine's table for these graphs' evaluations - not a step taken directly's: OpenMM's own kernel takes the force there)
-            if (nat.ljSlots != nb.maxSlots) { if (nat.ljScls) cudaFree(nat.ljScls); CK(cudaMalloc(&nat.ljScls, (size_t)nb.maxSlots * 4)); nat.ljSlots = nb.maxSlots; }
+            if (nat.ljSlots != nb.maxSlots) { if (nat.ljScls) { cudaFree(nat.ljScls); nat.ljScls = nullptr; nat.ljSlots = 0; } CK(cudaMalloc(&nat.ljScls, (size_t)nb.maxSlots * 4)); nat.ljSlots = nb.maxSlots; }
             nb.ljTab = nat.ljTab; nb.ljCls = nat.ljScls; nb.ljNc = nat.ljNc;
         }
         if (!nat.pairF.empty()) {
@@ -2255,7 +2255,7 @@ extern "C" __global__ void __launch_bounds__(128) ommPairFusedE(OMM_FUSED_ARGS) 
             for (size_t q = 0; q < nat.pairF.size(); q++) {
                 Native::PairSlots& Q = nat.pairS[q]; const size_t bytes = (size_t)nb.maxSlots * nat.pairF[q].nper * (dc() ? 8 : 4);
                 if (Q.bytes != bytes || Q.slots != nb.maxSlots || (bool)Q.sgrp != (bool)nat.pairF[q].grp || (bool)Q.rankS != (bool)nat.pairF[q].fnDirect) {
-                    if (Q.sprm) cudaFree(Q.sprm); if (Q.sgrp) cudaFree(Q.sgrp); if (Q.rankS) cudaFree(Q.rankS); Q.sgrp = nullptr; Q.rankS = nullptr;
+                    if (Q.sprm) { cudaFree(Q.sprm); Q.sprm = nullptr; } if (Q.sgrp) { cudaFree(Q.sgrp); Q.sgrp = nullptr; } if (Q.rankS) { cudaFree(Q.rankS); Q.rankS = nullptr; } Q.bytes = 0; Q.slots = 0;
                     CK(cudaMalloc(&Q.sprm, bytes)); if (nat.pairF[q].grp) CK(cudaMalloc(&Q.sgrp, 2 * (size_t)nb.maxSlots * 8)); if (nat.pairF[q].fnDirect) CK(cudaMalloc(&Q.rankS, (size_t)nb.maxSlots * 4)); Q.bytes = bytes; Q.slots = nb.maxSlots;
                 }
             }
