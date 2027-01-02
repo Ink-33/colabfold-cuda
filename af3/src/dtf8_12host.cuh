@@ -25,7 +25,20 @@ inline int ensureMask() {
   }
   if (state < 0) {
     if (capturingNow()) return 0;
-    if ((LF_DT_F8_SM12_AUTO ? (ccOf() != 120 || tri90::smCount() != 188) : (ccOf() != 120 && ccOf() != 121)) || !fitsSmem(49712u)) {
+#if LF_DT_F8_SM12_AUTO
+    // This readiness mask follows the active device. Match it with the
+    // properties of that same device, even after a change of device.
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    const bool eligible = prop.major == 12 && prop.minor == 0 && prop.multiProcessorCount == 188 &&
+                          prop.sharedMemPerBlockOptin >= 49712u;
+#else
+    const bool eligible = (ccOf() == 120 || ccOf() == 121) && fitsSmem(49712u);
+#endif
+    if (!eligible) {
       state = 0;
     } else {
       state = (ready() ? 1 : 0) | (readyUp() ? 2 : 0);

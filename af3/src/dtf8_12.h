@@ -2,8 +2,8 @@
 // TMA E4M3->FP32->FP16 GEMM and fused 2-way/3-way Up+SwiGLU->E4M3 suite for AF3 diffusion.
 // Replaces cuBLASLt sm89_xmma_gemm_e4m3f16 (0.5x MMA rate on GeForce sm_120) and unfused
 // swigluK<__half, UP, 1536, true> with 0-ULP bit-exact full-rate TMA kernels.
-// Standalone translation unit (dtf8_12_tu.cu): default -DLF_DT_F8_SM12=0 compiles out completely
-// with zero getenv(), zero symbols, and zero SASS diff vs stock.
+// Unset: automatic on 188-SM sm_120 devices from 1,000 rows.
+// Explicit 1 keeps all eligible shapes on sm_120 and sm_121. Explicit 0 compiles out this path.
 // Runtime env toggling requires explicit -DLF_DT_F8_SM12_TEST_ENV=1 (default 0: zero getenv()).
 #pragma once
 #ifndef LF_DT_F8_SM12
