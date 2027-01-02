@@ -33,6 +33,9 @@ struct PackCache {
   }
 };
 inline LF_TLS PackCache PACK_CACHE;
+#if LF_GRIDIN16_TMA_SM12_AUTO
+inline LF_TLS bool autoJob = false;
+#endif
 
 inline void warmIfNeeded() {
   if (!capturingNow()) warm();
@@ -81,7 +84,9 @@ inline PackedPair getOrPack(const half* wQkvg, const half* wBias, int C, int Wd,
 inline bool prepare(const std::string& pre, const float* pair, int n, int C, int Wd, int heads,
                     const float* gateBias, PackedPair& outPack) {
   outPack = {};
-  if (LF_GRIDIN16_TMA_SM12_AUTO && (n < 512 || C > 384)) return false;
+#if LF_GRIDIN16_TMA_SM12_AUTO
+  if (!autoJob || n < 512 || (C != 256 && C != 384)) return false;
+#endif
   if (!pair || !PAIR16 || n <= 0 || n > 65535 || Wd <= 0 || Wd > 16384 || (Wd & 63) != 0 || heads <= 0 || heads > 16) return false;
   if (C != 256 && C != 320 && C != 384 && C != 448 && C != 512) return false;
   if (!readyFor(C)) return false;

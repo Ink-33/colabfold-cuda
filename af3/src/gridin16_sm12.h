@@ -1,4 +1,4 @@
-// gridin16_sm12.h - Blackwell (sm_120a / sm_121a) 0-ULP bit-exact single-pass fused
+// gridin16_sm12.h - Blackwell (sm_120a / sm_121a) single-pass fused
 // LayerNorm + PairBias + Q/K/V/Gate 2D TMA wide-pair grid input projection (C in {256, 320, 384, 448, 512}).
 //
 // Dedicated translation unit (gridin16_sm12_tu.cu) so non-Blackwell builds and
@@ -51,7 +51,7 @@ bool packWeights(const half* wQkvg, int C, int N, half* wtOut,
 
 // Single-pass fused BF16-pair LayerNorm + optional 16-head PairBias + A-resident 64x256 2D TMA
 // FP16-weight / FP32-accum QKV/Gate projection (+ optional inline gateBias).
-// 0-ULP bit-exact to lnNormHeadsK + cuBLASLt linear<half, half> (+ launchAddGateBias).
+// The automatic path is scoped by model and mode in af3.cu. Explicit 1 retains the full opt-in.
 bool launch(int C, bool tr,
             const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
             const half* wtQkvg, const half* wbTrans, const float* gateBias,
