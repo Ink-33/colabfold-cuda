@@ -2114,10 +2114,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       return 1;
     }
     const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
-    const std::vector<float> logits = download(paeLogits, pairs * 64);
-    FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
-    fwrite(logits.data(), 4, logits.size(), lf);
-    closeOut(lf, stem + "_pae_logits.f32");
+    {  // Release the 64 floats per pair before formatting the raw JSON.
+      const std::vector<float> logits = download(paeLogits, pairs * 64);
+      FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
+      fwrite(logits.data(), 4, logits.size(), lf);
+      closeOut(lf, stem + "_pae_logits.f32");
+    }
 #if LF_AF2_FAST_POST
     af2_post::writeRawConfidencesFile(
         stem + "_raw_confidences.json", plddt.data(), L, pae.data(), pairs, ptm, iptm,

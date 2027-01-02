@@ -1407,27 +1407,28 @@ inline void writeConfidenceFiles(
   std::string head, tail;
   buildConfidencesHeadAndTail(pdbPath, L, mask37, aatype, asym, ri, firstAsym, plddt, pdbChainFn, head, tail);
 
-  std::vector<detail::CharBuf> contactParts;
-  if (!contact.empty()) contactParts = detail::renderMatrixParts(contact.data(), L);
-  std::vector<detail::CharBuf> paeParts =
-      detail::renderMatrixParts(pae.empty() ? nullptr : pae.data(), pae.empty() ? 0 : L);
-
   const std::string confPath = stem + "_confidences.json";
-  FILE* f = openFn(confPath);
+  // Format one square matrix at a time. Close on an allocation exception too.
+  std::unique_ptr<FILE, int (*)(FILE*)> file(openFn(confPath), std::fclose);
+  FILE* f = file.get();
+  auto writeMatrix = [&](const std::vector<float>& v) {
+    for (const auto& p : detail::renderMatrixParts(v.data(), v.empty() ? 0 : L))
+      std::fwrite(p.data.get(), 1, p.size, f);
+  };
   std::fwrite(head.data(), 1, head.size(), f);
   if (!contact.empty()) {
     static constexpr char kContactKey[] = " \"contact_probs\": ";
     static constexpr char kAfterContact[] = ",\n \"pae\": ";
     std::fwrite(kContactKey, 1, sizeof(kContactKey) - 1u, f);
-    for (const auto& p : contactParts) std::fwrite(p.data.get(), 1, p.size, f);
+    writeMatrix(contact);
     std::fwrite(kAfterContact, 1, sizeof(kAfterContact) - 1u, f);
   } else {
     static constexpr char kPaeKey[] = " \"pae\": ";
     std::fwrite(kPaeKey, 1, sizeof(kPaeKey) - 1u, f);
   }
-  for (const auto& p : paeParts) std::fwrite(p.data.get(), 1, p.size, f);
+  writeMatrix(pae);
   std::fwrite(tail.data(), 1, tail.size(), f);
-  closeFn(f, confPath);
+  closeFn(file.release(), confPath);
 
   const std::string summary = buildSummaryConfidencesJson(
       L, plddt, pae.empty() ? nullptr : pae.data(), ptm, iptm, mean, cs, chainLayout);
