@@ -217,6 +217,8 @@ struct CharBuf {
   char* ensureExtra(char* cur, size_t extra) {
     const size_t used = (size_t)(cur - data.get());
     if (used + extra <= cap) return cur;
+    // During rendering cur owns the live length. Preserve the prefix when growing.
+    size = used;
     reserveUninit(used + extra);
     return data.get() + used;
   }
