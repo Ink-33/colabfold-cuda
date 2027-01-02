@@ -26,7 +26,8 @@ for a in "$@"; do
         LF_GRAD_PX_PERM_HOST|LF_GRAD_RF3_PLDDT_HOST|\
         LF_GRAD_B2_DIFF_HOST|LF_GRAD_AF2_LOSS_HOST|\
         LF_GRAD_PX_LOSS_HOST|LF_GRAD_B2_SYM_HOST|\
-        LF_GRAD_B2_CONTACT_HOST|LF_GRAD_OF3_PERM_HOST)
+        LF_GRAD_B2_CONTACT_HOST|LF_GRAD_OF3_PERM_HOST|\
+        LF_GRAD_OF3_LOSS_HOST)
           v=1
           if [[ $d == *=* ]]; then v=${d#*=}; fi
           case "$v" in
@@ -83,7 +84,10 @@ build() {
     train-boltz2|train-boltz2-f64|test-boltz2sym)
       add_grad_host B2_SYM boltz2sym ;;&
     train-boltz2|train-boltz2-f64|test-boltz2contact|test-boltz2contact-f64)
-      add_grad_host B2_CONTACT boltz2contact ;;
+      add_grad_host B2_CONTACT boltz2contact ;;&
+    train-of3|train-of3-gemm80|train-of3-f64|train-protenix|train-protenix-f64|train-mol1|\
+    train-rf3|train-rf3-f64|train-boltz2|train-boltz2-f64|test-of3loss|test-boltz2loss)
+      add_grad_host OF3_LOSS of3loss ;;
   esac
   local log="$BL/${out##*/}.log"
   build_logs+=("$log")
@@ -778,6 +782,7 @@ for f in grad/*_test.cpp grad/test_*.cpp; do
   objects=()
   case "$b" in
     of3perm_simd_perf_parity_test) add_grad_host OF3_PERM of3perm ;;
+    of3loss_host_tu_parity_test) add_grad_host OF3_LOSS of3loss ;;
     pxloss_host_tu_parity_test) add_grad_host PX_LOSS pxloss ;;
     boltz2sym_host_tu_parity_test) add_grad_host B2_SYM boltz2sym ;;
     boltz2contact_host_tu_parity_test) add_grad_host B2_CONTACT boltz2contact ;;

@@ -34,6 +34,7 @@
 #include <vector>
 #include <cfenv>
 #include <type_traits>
+#if !(defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST && !defined(LF_GRAD_OF3_LOSS_HOST_IMPL))
 #if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #if defined(_MSC_VER)
@@ -56,6 +57,7 @@
 #define OF3_ZIV_EXP_OK 1
 #else
 #define OF3_ZIV_EXP_OK 0
+#endif
 #endif
 
 namespace of3 {
@@ -152,6 +154,7 @@ static inline void evalLddt4(double del, double& eOut, double& deOut) noexcept {
   deOut = de;
 }
 
+#if !(defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST && !defined(LF_GRAD_OF3_LOSS_HOST_IMPL))
 static constexpr double EXP_INV_LN2_128 = 184.66496523378731618097;
 static constexpr double EXP_LN2_128_HI = 0x1.62e42fefa39efp-8;
 static constexpr double EXP_LN2_128_LO = 0x1.abc9e3b39803fp-63;
@@ -762,6 +765,7 @@ static inline void evalLddt4Batch(const double* __restrict__ dels, size_t count,
 #endif
   for (size_t i = 0; i < count; ++i) evalLddt4(dels[i], eOut[i], deOut[i]);
 }
+#endif
 
 static inline uint64_t hashVoxel(int64_t x, int64_t y, int64_t z) noexcept {
   uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ull;
@@ -1026,6 +1030,7 @@ static inline bool distSq3UsesFma() noexcept {
   return uses;
 }
 
+#if !(defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST && !defined(LF_GRAD_OF3_LOSS_HOST_IMPL))
 static inline int hwSimdGridMode() noexcept {
 #if !defined(__CUDACC__)
 #if defined(__AVX512F__)
@@ -2487,6 +2492,7 @@ struct LddtSubGrid {
     }
   }
 };
+#endif
 
 }  // namespace detail
 
@@ -2671,7 +2677,261 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
 struct Diffusion { double mse = 0, bond = 0, lddt = 0, total = 0; };
 struct DiffusionWeights { double mse = 4, bond = 0, lddt = 4, dna = 5, rna = 5, ligand = 10, sigmaData = 16; bool rf3Lddt = false; };   // (rf3Lddt: smooth LDDT's pairs as RF3 takes them, of3dev::lddtPair)
 
+// the nearest of K bin centres lo + (k + 1/2) (hi - lo) / K (binned_one_hot)
+inline int nearestBin(double v, double lo, double hi, int K) {
+  if (K <= 0 || std::isnan(v)) return -1;
+  if (K == 1) return 0;
+  if (v >= hi) return K - 1;
+  if (v <= lo) return 0;
+  const double w = (hi - lo) / K;
+  // For tiny bins on a large offset, multiple centres can round to the same
+  // value. Keep the scan's first tie when rounding can span a bin.
+  const double resolution = 16 * std::numeric_limits<double>::epsilon() * std::max(std::fabs(lo), std::fabs(hi));
+  if (w >= std::numeric_limits<double>::min() && std::isfinite(w) && w > resolution) {
+    const double q = std::floor((v - lo) / w);
+    const int k0 = q <= 0 ? 0 : (q >= (double)(K - 1) ? K - 1 : (int)q);
+    const int loK = std::max(0, k0 - 1), hiK = std::min(K - 1, k0 + 1);
+    int best = loK;
+    double bd = std::fabs(v - (lo + w / 2 + loK * w));
+    for (int k = loK + 1; k <= hiK; ++k) {
+      const double d = std::fabs(v - (lo + w / 2 + k * w));
+      if (d < bd) { bd = d; best = k; }
+    }
+    return best;
+  }
+  int best = 0; double bd = std::numeric_limits<double>::infinity();
+  for (int k = 0; k < K; ++k) { const double d = std::fabs(v - (lo + w / 2 + k * w)); if (d < bd) { bd = d; best = k; } }
+  return best;
+}
+
+// the representative atoms' positions and masks under a structure's atom mask
+inline void reps(const Layout& L, const std::vector<double>& am, std::vector<int>& idx, std::vector<char>& ok,
+                 const std::vector<double>* xyz = nullptr) {
+  const int n = std::max(0, L.n);
+  idx.assign((size_t)n, -1); ok.assign((size_t)n, 0);
+  for (int t = 0; t < n; ++t) {
+    idx[t] = t < (int)L.rep.size() ? L.rep[t] : -1;
+    ok[t] = idx[t] >= 0 && (size_t)idx[t] < am.size() && am[idx[t]] > 0 && (!xyz || finiteXYZ(*xyz, idx[t]));
+  }
+}
+
+// a structure's token frames (get_token_frame_atoms): (a, b, c) slots and validity
+inline void frames(const Layout& L, const std::vector<double>& x, const std::vector<double>& am,
+                   std::vector<std::array<int, 3>>& f, std::vector<char>& valid, double angle = 25) {
+  const int n = std::max(0, L.n);
+  f.assign((size_t)n, {-1, -1, -1}); valid.assign((size_t)n, 0);
+  auto hasMask = [&](int a) { return a >= 0 && (size_t)a < am.size() && am[a] > 0; };
+  const double cmax = std::cos(angle * M_PI / 180), cmin = std::cos((180 - angle) * M_PI / 180);
+  const size_t A = std::min(L.atoms(), L.exists.size());
+
+  bool anyAtomized = false;
+  for (int t = 0; t < n; ++t) {
+    if (t < (int)L.atomized.size() && L.atomized[t]) { anyAtomized = true; break; }
+  }
+
+  // Group valid resolved finite atoms by asym ID once in CSR layout so atomized tokens scan only their own chain.
+  detail::FlatIntMap asymMap;
+  std::vector<int> cStart, cCount, cAtoms;
+  if (anyAtomized && A > 0 && L.dense > 0) {
+    asymMap.init(32);
+    int nChains = 0;
+    std::vector<int> asymKeys;
+    for (int t = 0; t < n && t < (int)L.asym.size(); ++t) {
+      if (!(t < (int)L.atomized.size() && L.atomized[t])) continue;
+      if (((size_t)nChains + 1) * 2 >= asymMap.slots.size()) {
+        detail::FlatIntMap grown;
+        grown.init(((size_t)nChains + 1) * 2);
+        for (int c = 0; c < nChains; ++c) { bool ins = false; grown.findOrInsert(asymKeys[(size_t)c], c, ins); }
+        asymMap = std::move(grown);
+      }
+      bool ins = false;
+      asymMap.findOrInsert(L.asym[(size_t)t], nChains, ins);
+      if (ins) { asymKeys.push_back(L.asym[(size_t)t]); ++nChains; }
+    }
+    cCount.assign((size_t)nChains, 0);
+    for (size_t i = 0; i < A; ++i) {
+      const size_t tk = i / (size_t)L.dense;
+      if (tk >= L.asym.size() || !L.exists[i] || !hasMask((int)i) || !finiteXYZ(x, (int)i)) continue;
+      const int cid = asymMap.find(L.asym[tk]);
+      if (cid >= 0) ++cCount[(size_t)cid];
+    }
+    cStart.assign((size_t)nChains, 0);
+    int total = 0;
+    for (int c = 0; c < nChains; ++c) { cStart[(size_t)c] = total; total += cCount[(size_t)c]; cCount[(size_t)c] = 0; }
+    cAtoms.resize((size_t)total);
+    for (size_t i = 0; i < A; ++i) {
+      const size_t tk = i / (size_t)L.dense;
+      if (tk >= L.asym.size() || !L.exists[i] || !hasMask((int)i) || !finiteXYZ(x, (int)i)) continue;
+      const int cid = asymMap.find(L.asym[tk]);
+      if (cid >= 0) cAtoms[(size_t)(cStart[(size_t)cid] + cCount[(size_t)cid]++)] = (int)i;
+    }
+  }
+
+  for (int t = 0; t < n; ++t) {
+    std::array<int, 3> fr = t < (int)L.frame.size() ? L.frame[t] : std::array<int, 3>{-1, -1, -1};
+    const bool isAtomized = t < (int)L.atomized.size() && L.atomized[t];
+    if (isAtomized) {
+      // the start atom's two nearest other same-chain atoms
+      const int s = t < (int)L.start.size() ? L.start[t] : -1;
+      if (!hasMask(s) || !finiteXYZ(x, s) || t >= (int)L.asym.size()) continue;
+      const int cid = asymMap.find(L.asym[(size_t)t]);
+      if (cid < 0 || cCount[(size_t)cid] < 3) continue;
+      std::pair<double, int> best0{std::numeric_limits<double>::infinity(), -1}, best1 = best0;
+      const int beg = cStart[(size_t)cid], end = beg + cCount[(size_t)cid];
+      for (int pIdx = beg; pIdx < end; ++pIdx) {
+        const int i = cAtoms[(size_t)pIdx];
+        if (i == s) continue;
+        double s2 = 0;
+        for (int p = 0; p < 3; ++p) { double e = x[(size_t)s * 3 + p] - x[(size_t)i * 3 + p]; s2 += EPS + e * e; }
+        const double distVal = std::sqrt(s2);
+        if (!std::isfinite(distVal)) continue;
+        const std::pair<double, int> cur{distVal, i};
+        if (cur < best0) { best1 = best0; best0 = cur; }
+        else if (cur < best1) { best1 = cur; }
+      }
+      if (best1.second < 0) continue;
+      fr = {best0.second, s, best1.second};
+    }
+    if (!hasMask(fr[0]) || !hasMask(fr[1]) || !hasMask(fr[2])) continue;
+    if (!finiteXYZ(x, fr[0]) || !finiteXYZ(x, fr[1]) || !finiteXYZ(x, fr[2])) continue;
+    if (isAtomized) {
+      double u[3], v[3], uv = 0, uu = EPS, vv = EPS;
+      for (int p = 0; p < 3; ++p) { u[p] = x[(size_t)fr[0] * 3 + p] - x[(size_t)fr[1] * 3 + p]; v[p] = x[(size_t)fr[2] * 3 + p] - x[(size_t)fr[1] * 3 + p]; }
+      for (int p = 0; p < 3; ++p) { uv += u[p] * v[p]; uu += u[p] * u[p]; vv += v[p] * v[p]; }
+      if (uu - EPS <= 1e-16 || vv - EPS <= 1e-16) continue;
+      const double c = uv / (std::sqrt(uu) * std::sqrt(vv));
+      if (!(c < cmax && c > cmin)) continue;
+    }
+    f[t] = fr; valid[t] = 1;
+  }
+}
+
+// Algorithm 29: point x_j expressed in frame (a, b, c)
+inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& f, const double* pt, double out[3]) {
+  const size_t nAtoms = x.size() / 3;
+  if (f[0] < 0 || f[1] < 0 || f[2] < 0 ||
+      (size_t)f[0] >= nAtoms || (size_t)f[1] >= nAtoms || (size_t)f[2] >= nAtoms) {
+    out[0] = out[1] = out[2] = 0;
+    return;
+  }
+  const auto B = detail::FrameBasis::make(x, f);
+  B.apply(pt, out);
+}
+
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST
 namespace detail {
+template <class R>
+static inline double crossEntropyScalar(const R* lg, int K, int bin, double scale, double* g) {
+  if (K <= 0 || bin < 0 || bin >= K) return 0;
+  if (K <= 128) {
+    double ex[128];
+    double mx = (double)lg[0];
+    for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+    double other = 0;
+    for (int k = 0; k < bin; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
+    }
+    for (int k = bin + 1; k < K; ++k) {
+      ex[k] = std::exp((double)lg[k] - mx);
+      other += ex[k];
+    }
+    const double target = (double)lg[bin] - mx;
+    if (target != 0) ex[bin] = std::exp(target);
+    const double z = (target == 0 ? 1.0 : ex[bin]) + other;
+    if (g) {
+      ex[bin] = -other;
+      for (int k = 0; k < K; ++k) g[k] += scale * (ex[k] / z);
+    }
+    return target == 0 ? std::log1p(other) : std::log(z) - target;
+  }
+  double mx = (double)lg[0];
+  for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  double other = 0;
+  for (int k = 0; k < K; ++k) if (k != bin) other += std::exp((double)lg[k] - mx);
+  const double target = (double)lg[bin] - mx, z = std::exp(target) + other;
+  if (g) for (int k = 0; k < K; ++k)
+    g[k] += scale * ((k == bin ? -other : std::exp((double)lg[k] - mx)) / z);
+  return target == 0 ? std::log1p(other) : std::log(z) - target;
+}
+double crossEntropyHost(const float* lg, int K, int bin, double scale, double* g);
+double crossEntropyHost(const double* lg, int K, int bin, double scale, double* g);
+}  // namespace detail
+
+// cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
+template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
+  if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+    return detail::crossEntropyHost(lg, K, bin, scale, g);
+  } else {
+    return detail::crossEntropyScalar(lg, K, bin, scale, g);
+  }
+}
+#endif
+
+#if defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST && !defined(LF_GRAD_OF3_LOSS_HOST_IMPL)
+namespace detail {
+const char* simdTier() noexcept;
+const char* expSimdTier() noexcept;
+}  // namespace detail
+
+Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                        const std::vector<double>& gm, double t, const DiffusionWeights& W, std::vector<double>* dx,
+                        double scale = 1,
+                        const std::function<double(double, std::vector<double>*)>& smoothLddt = {},
+                        const std::vector<double>* lossAtom = nullptr);
+double lddt(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm);
+template <class R>
+double distogramLoss(const Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
+                     const R* logits, int K, double scale, double* g);
+extern template double distogramLoss<float>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                            const float*, int, double, double*);
+extern template double distogramLoss<double>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                             const double*, int, double, double*);
+template <class R>
+double plddtLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                 const std::vector<double>& gm, const R* logits, int K, double scale, double* g);
+extern template double plddtLoss<float>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                        const std::vector<double>&, const float*, int, double, double*);
+extern template double plddtLoss<double>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                         const std::vector<double>&, const double*, int, double, double*);
+template <class R>
+double pdeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+               const std::vector<double>& gm, const R* logits, int K, double scale, double* g);
+extern template double pdeLoss<float>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                      const std::vector<double>&, const float*, int, double, double*);
+extern template double pdeLoss<double>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                       const std::vector<double>&, const double*, int, double, double*);
+template <class R>
+double paeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+               const std::vector<double>& gm, const R* logits, int K, double scale, double* g);
+extern template double paeLoss<float>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                      const std::vector<double>&, const float*, int, double, double*);
+extern template double paeLoss<double>(const Layout&, const std::vector<double>&, const std::vector<double>&,
+                                       const std::vector<double>&, const double*, int, double, double*);
+template <class R>
+double resolvedLoss(const Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g);
+extern template double resolvedLoss<float>(const Layout&, const std::vector<double>&, const float*, double, double*);
+extern template double resolvedLoss<double>(const Layout&, const std::vector<double>&, const double*, double, double*);
+#else
+#ifdef LF_GRAD_OF3_LOSS_HOST_IMPL
+#define OF3_LOSS_API
+#else
+#define OF3_LOSS_API inline
+#endif
+
+namespace detail {
+
+OF3_LOSS_API const char* simdTier() noexcept {
+  const int lvl = hwSimdGridMode();
+  return lvl >= 2 ? "AVX-512F" : (lvl == 1 ? "AVX2" : "scalar");
+}
+
+OF3_LOSS_API const char* expSimdTier() noexcept {
+  const int lvl = hwSimdExpMode();
+  return lvl >= 2 ? "AVX-512F" : (lvl == 1 ? "AVX2" : "scalar");
+}
 
 #if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((noinline))
@@ -3040,7 +3300,7 @@ static inline double diffusionSmoothLddtGrid(const std::vector<double>& x, const
 
 // one diffusion sample: x the denoised positions, xt/gm the truth and its resolved mask; dx += d total / d x * scale
 // `smoothLddt` (null: the host's below) computes 1 - lddt and adds its scaled gradient - of3dev::SmoothLddt on the device
-inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+OF3_LOSS_API Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                const std::vector<double>& gm, double t, const DiffusionWeights& W, std::vector<double>* dx,
                                double scale = 1,
                                const std::function<double(double, std::vector<double>*)>& smoothLddt = {},
@@ -3180,7 +3440,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
 
 // lDDT (all atoms, as a validation metric): over resolved atom pairs l != m within 15 A in the truth (30 where m is a
 // nucleotide's), the mean over thresholds 0.5, 1, 2, 4 of |d - d_true| below it, averaged over the pairs
-inline double lddt(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm) {
+OF3_LOSS_API double lddt(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm) {
   const size_t A = L.atoms();
   std::vector<size_t> live;
   for (size_t i = 0; i < A && i < L.exists.size() && i < gm.size(); ++i)
@@ -3243,7 +3503,8 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
 }
 
 // cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
-template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
+namespace detail {
+template <class R> static inline double crossEntropyImpl(const R* lg, int K, int bin, double scale, double* g) {
   if (K <= 0 || bin < 0 || bin >= K) return 0;
   // Keep the other bins separate: when the target dominates, z can round to 1 and p_target - 1 to 0.
   if (K <= 128) {
@@ -3253,17 +3514,17 @@ template <class R> inline double crossEntropy(const R* lg, int K, int bin, doubl
     bool simdDone = false;
 #if OF3_ZIV_EXP_OK && !defined(__CUDACC__)
     if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
-      const int mode = detail::hwSimdExpMode();
-      if (mode > 0 && K >= 4 && detail::isRoundNearest()) {
+      const int mode = hwSimdExpMode();
+      if (mode > 0 && K >= 4 && isRoundNearest()) {
 #if OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__)
         if (mode == 2 && K >= 8) {
-          mx = detail::fillExpAvx512(lg, K, ex);
+          mx = fillExpAvx512(lg, K, ex);
           simdDone = true;
         }
 #endif
 #if OF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
         if (!simdDone) {
-          mx = detail::fillExpAvx2Fma(lg, K, ex);
+          mx = fillExpAvx2Fma(lg, K, ex);
           simdDone = true;
         }
 #endif
@@ -3306,46 +3567,25 @@ template <class R> inline double crossEntropy(const R* lg, int K, int bin, doubl
     g[k] += scale * ((k == bin ? -other : std::exp((double)lg[k] - mx)) / z);
   return target == 0 ? std::log1p(other) : std::log(z) - target;
 }
-// the nearest of K bin centres lo + (k + 1/2) (hi - lo) / K (binned_one_hot)
-inline int nearestBin(double v, double lo, double hi, int K) {
-  if (K <= 0 || std::isnan(v)) return -1;
-  if (K == 1) return 0;
-  if (v >= hi) return K - 1;
-  if (v <= lo) return 0;
-  const double w = (hi - lo) / K;
-  // For tiny bins on a large offset, multiple centres can round to the same
-  // value. Keep the scan's first tie when rounding can span a bin.
-  const double resolution = 16 * std::numeric_limits<double>::epsilon() * std::max(std::fabs(lo), std::fabs(hi));
-  if (w >= std::numeric_limits<double>::min() && std::isfinite(w) && w > resolution) {
-    const double q = std::floor((v - lo) / w);
-    const int k0 = q <= 0 ? 0 : (q >= (double)(K - 1) ? K - 1 : (int)q);
-    const int loK = std::max(0, k0 - 1), hiK = std::min(K - 1, k0 + 1);
-    int best = loK;
-    double bd = std::fabs(v - (lo + w / 2 + loK * w));
-    for (int k = loK + 1; k <= hiK; ++k) {
-      const double d = std::fabs(v - (lo + w / 2 + k * w));
-      if (d < bd) { bd = d; best = k; }
-    }
-    return best;
-  }
-  int best = 0; double bd = std::numeric_limits<double>::infinity();
-  for (int k = 0; k < K; ++k) { const double d = std::fabs(v - (lo + w / 2 + k * w)); if (d < bd) { bd = d; best = k; } }
-  return best;
-}
 
-// the representative atoms' positions and masks under a structure's atom mask
-inline void reps(const Layout& L, const std::vector<double>& am, std::vector<int>& idx, std::vector<char>& ok,
-                 const std::vector<double>* xyz = nullptr) {
-  const int n = std::max(0, L.n);
-  idx.assign((size_t)n, -1); ok.assign((size_t)n, 0);
-  for (int t = 0; t < n; ++t) {
-    idx[t] = t < (int)L.rep.size() ? L.rep[t] : -1;
-    ok[t] = idx[t] >= 0 && (size_t)idx[t] < am.size() && am[idx[t]] > 0 && (!xyz || finiteXYZ(*xyz, idx[t]));
-  }
+#if defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST
+OF3_LOSS_API double crossEntropyHost(const float* lg, int K, int bin, double scale, double* g) {
+  return crossEntropyImpl<float>(lg, K, bin, scale, g);
 }
+OF3_LOSS_API double crossEntropyHost(const double* lg, int K, int bin, double scale, double* g) {
+  return crossEntropyImpl<double>(lg, K, bin, scale, g);
+}
+#endif
+}  // namespace detail
+
+#if !(defined(LF_GRAD_OF3_LOSS_HOST) && LF_GRAD_OF3_LOSS_HOST)
+template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
+  return detail::crossEntropyImpl(lg, K, bin, scale, g);
+}
+#endif
 
 // distogram: logits [n * n * K] (K 64), gradient * scale into g [n * n * K]
-template <class R> inline double distogramLoss(const Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
+template <class R> OF3_LOSS_API double distogramLoss(const Layout& L, const std::vector<double>& xt, const std::vector<double>& gm,
                                                 const R* logits, int K, double scale, double* g) {
   if (K <= 0 || L.n <= 0 || !logits) return 0;
   std::vector<int> ri; std::vector<char> ok; reps(L, gm, ri, ok, &xt);
@@ -3374,7 +3614,7 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
         const int bin = nearestBin(std::sqrt(d2), 2, 22, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -3383,7 +3623,7 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
 }
 
 // pLDDT: logits [atoms * K] (a slot's at its headRow, K 50)
-template <class R> inline double plddtLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+template <class R> OF3_LOSS_API double plddtLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                             const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (K <= 0 || L.n <= 0 || !logits) return 0;
   const size_t A = L.atoms();
@@ -3430,7 +3670,7 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
         const double lddtVal = acc / den32(cnt);
         const int bin = nearestBin(lddtVal, 0, 1, K);
         if (bin < 0) continue;
-        part += crossEntropy(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
+        part += detail::crossEntropyImpl(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
       }
       return part;
     });
@@ -3464,7 +3704,7 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
       const double lddtVal = (0.25 * (double)q4Arr[i]) / den32((double)cntArr[i]);
       const int bin = nearestBin(lddtVal, 0, 1, K);
       if (bin < 0) continue;
-      part += crossEntropy(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
+      part += detail::crossEntropyImpl(logits + L.headRow(l) * K, K, bin, sc, g ? g + L.headRow(l) * K : nullptr);
     }
     return part;
   });
@@ -3472,7 +3712,7 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
 }
 
 // PDE: logits [n * n * K]; the prediction's representatives under every existing atom
-template <class R> inline double pdeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+template <class R> OF3_LOSS_API double pdeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (K <= 0 || L.n <= 0 || !logits) return 0;
   std::vector<int> ri; std::vector<char> ok; reps(L, gm, ri, ok, &xt);
@@ -3510,7 +3750,7 @@ template <class R> inline double pdeLoss(const Layout& L, const std::vector<doub
         const int bin = nearestBin(std::fabs(dp - dg), 0, 32, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -3518,109 +3758,8 @@ template <class R> inline double pdeLoss(const Layout& L, const std::vector<doub
   return sum / den32(cnt);
 }
 
-// a structure's token frames (get_token_frame_atoms): (a, b, c) slots and validity
-inline void frames(const Layout& L, const std::vector<double>& x, const std::vector<double>& am,
-                   std::vector<std::array<int, 3>>& f, std::vector<char>& valid, double angle = 25) {
-  const int n = std::max(0, L.n);
-  f.assign((size_t)n, {-1, -1, -1}); valid.assign((size_t)n, 0);
-  auto hasMask = [&](int a) { return a >= 0 && (size_t)a < am.size() && am[a] > 0; };
-  const double cmax = std::cos(angle * M_PI / 180), cmin = std::cos((180 - angle) * M_PI / 180);
-  const size_t A = std::min(L.atoms(), L.exists.size());
-
-  bool anyAtomized = false;
-  for (int t = 0; t < n; ++t) {
-    if (t < (int)L.atomized.size() && L.atomized[t]) { anyAtomized = true; break; }
-  }
-
-  // Group valid resolved finite atoms by asym ID once in CSR layout so atomized tokens scan only their own chain.
-  detail::FlatIntMap asymMap;
-  std::vector<int> cStart, cCount, cAtoms;
-  if (anyAtomized && A > 0 && L.dense > 0) {
-    asymMap.init(32);
-    int nChains = 0;
-    std::vector<int> asymKeys;
-    for (int t = 0; t < n && t < (int)L.asym.size(); ++t) {
-      if (!(t < (int)L.atomized.size() && L.atomized[t])) continue;
-      if (((size_t)nChains + 1) * 2 >= asymMap.slots.size()) {
-        detail::FlatIntMap grown;
-        grown.init(((size_t)nChains + 1) * 2);
-        for (int c = 0; c < nChains; ++c) { bool ins = false; grown.findOrInsert(asymKeys[(size_t)c], c, ins); }
-        asymMap = std::move(grown);
-      }
-      bool ins = false;
-      asymMap.findOrInsert(L.asym[(size_t)t], nChains, ins);
-      if (ins) { asymKeys.push_back(L.asym[(size_t)t]); ++nChains; }
-    }
-    cCount.assign((size_t)nChains, 0);
-    for (size_t i = 0; i < A; ++i) {
-      const size_t tk = i / (size_t)L.dense;
-      if (tk >= L.asym.size() || !L.exists[i] || !hasMask((int)i) || !finiteXYZ(x, (int)i)) continue;
-      const int cid = asymMap.find(L.asym[tk]);
-      if (cid >= 0) ++cCount[(size_t)cid];
-    }
-    cStart.assign((size_t)nChains, 0);
-    int total = 0;
-    for (int c = 0; c < nChains; ++c) { cStart[(size_t)c] = total; total += cCount[(size_t)c]; cCount[(size_t)c] = 0; }
-    cAtoms.resize((size_t)total);
-    for (size_t i = 0; i < A; ++i) {
-      const size_t tk = i / (size_t)L.dense;
-      if (tk >= L.asym.size() || !L.exists[i] || !hasMask((int)i) || !finiteXYZ(x, (int)i)) continue;
-      const int cid = asymMap.find(L.asym[tk]);
-      if (cid >= 0) cAtoms[(size_t)(cStart[(size_t)cid] + cCount[(size_t)cid]++)] = (int)i;
-    }
-  }
-
-  for (int t = 0; t < n; ++t) {
-    std::array<int, 3> fr = t < (int)L.frame.size() ? L.frame[t] : std::array<int, 3>{-1, -1, -1};
-    const bool isAtomized = t < (int)L.atomized.size() && L.atomized[t];
-    if (isAtomized) {
-      // the start atom's two nearest other same-chain atoms
-      const int s = t < (int)L.start.size() ? L.start[t] : -1;
-      if (!hasMask(s) || !finiteXYZ(x, s) || t >= (int)L.asym.size()) continue;
-      const int cid = asymMap.find(L.asym[(size_t)t]);
-      if (cid < 0 || cCount[(size_t)cid] < 3) continue;
-      std::pair<double, int> best0{std::numeric_limits<double>::infinity(), -1}, best1 = best0;
-      const int beg = cStart[(size_t)cid], end = beg + cCount[(size_t)cid];
-      for (int pIdx = beg; pIdx < end; ++pIdx) {
-        const int i = cAtoms[(size_t)pIdx];
-        if (i == s) continue;
-        double s2 = 0;
-        for (int p = 0; p < 3; ++p) { double e = x[(size_t)s * 3 + p] - x[(size_t)i * 3 + p]; s2 += EPS + e * e; }
-        const double distVal = std::sqrt(s2);
-        if (!std::isfinite(distVal)) continue;
-        const std::pair<double, int> cur{distVal, i};
-        if (cur < best0) { best1 = best0; best0 = cur; }
-        else if (cur < best1) { best1 = cur; }
-      }
-      if (best1.second < 0) continue;
-      fr = {best0.second, s, best1.second};
-    }
-    if (!hasMask(fr[0]) || !hasMask(fr[1]) || !hasMask(fr[2])) continue;
-    if (!finiteXYZ(x, fr[0]) || !finiteXYZ(x, fr[1]) || !finiteXYZ(x, fr[2])) continue;
-    if (isAtomized) {
-      double u[3], v[3], uv = 0, uu = EPS, vv = EPS;
-      for (int p = 0; p < 3; ++p) { u[p] = x[(size_t)fr[0] * 3 + p] - x[(size_t)fr[1] * 3 + p]; v[p] = x[(size_t)fr[2] * 3 + p] - x[(size_t)fr[1] * 3 + p]; }
-      for (int p = 0; p < 3; ++p) { uv += u[p] * v[p]; uu += u[p] * u[p]; vv += v[p] * v[p]; }
-      if (uu - EPS <= 1e-16 || vv - EPS <= 1e-16) continue;
-      const double c = uv / (std::sqrt(uu) * std::sqrt(vv));
-      if (!(c < cmax && c > cmin)) continue;
-    }
-    f[t] = fr; valid[t] = 1;
-  }
-}
-// Algorithm 29: point x_j expressed in frame (a, b, c)
-inline void inFrame(const std::vector<double>& x, const std::array<int, 3>& f, const double* pt, double out[3]) {
-  const size_t nAtoms = x.size() / 3;
-  if (f[0] < 0 || f[1] < 0 || f[2] < 0 ||
-      (size_t)f[0] >= nAtoms || (size_t)f[1] >= nAtoms || (size_t)f[2] >= nAtoms) {
-    out[0] = out[1] = out[2] = 0;
-    return;
-  }
-  const auto B = detail::FrameBasis::make(x, f);
-  B.apply(pt, out);
-}
 // PAE: logits [n * n * K], i the frame token
-template <class R> inline double paeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+template <class R> OF3_LOSS_API double paeLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (K <= 0 || L.n <= 0 || !logits) return 0;
   const size_t A = L.atoms();
@@ -3663,7 +3802,7 @@ template <class R> inline double paeLoss(const Layout& L, const std::vector<doub
         const int bin = nearestBin(e, 0, 32, K);
         if (bin < 0) continue;
         const size_t ij = rowBase + (size_t)okJ[q];
-        part += crossEntropy(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
+        part += detail::crossEntropyImpl(logits + ij * K, K, bin, sc, g ? g + ij * K : nullptr);
       }
     }
     return part;
@@ -3672,16 +3811,19 @@ template <class R> inline double paeLoss(const Layout& L, const std::vector<doub
 }
 
 // experimentally resolved: logits [atoms * 2]
-template <class R> inline double resolvedLoss(const Layout& L, const std::vector<double>& gm, const R* logits, double scale,
-                                               double* g) {
+template <class R> OF3_LOSS_API double resolvedLoss(const Layout& L, const std::vector<double>& gm, const R* logits, double scale,
+                                                     double* g) {
   if (!logits) return 0;
   const size_t A = std::min(L.atoms(), std::min(L.exists.size(), gm.size()));
   double sum = 0, cnt = 0;
   for (size_t i = 0; i < A; ++i) cnt += L.exists[i] != 0;
   for (size_t i = 0; i < A; ++i)
-    if (L.exists[i]) sum += crossEntropy(logits + L.headRow(i) * 2, 2, gm[i] > 0, scale / den32(cnt), g ? g + L.headRow(i) * 2 : nullptr);
+    if (L.exists[i]) sum += detail::crossEntropyImpl(logits + L.headRow(i) * 2, 2, gm[i] > 0, scale / den32(cnt), g ? g + L.headRow(i) * 2 : nullptr);
   return sum / den32(cnt);
 }
+
+#undef OF3_LOSS_API
+#endif
 
 }  // namespace of3
 
