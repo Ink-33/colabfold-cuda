@@ -11,7 +11,7 @@
 #endif
 // 1-CTA/SM RR=4 (512 threads = 16 warps/SM, 64 KB SMEM, 0 B spills, 0-ULP bit-exact):
 // halves Bias reads (16 KB shared across 4 rows vs 2) and cuts cp.async issue count 6 -> 4/thread.
-// 0 off, 1 opt in on any sm_120 (MIN_N=500), 2 automatic on the measured 188-SM part (MIN_N=800,
+// 0 off, 1 opt in on any sm_120 (MIN_N=500), 2 automatic on the RTX PRO 6000 Workstation Edition alone (MIN_N=800,
 // filling the 800..992 gap below RR6's 993 floor while avoiding the L=700 wave-tail dip).
 #ifndef LF_F8L128_RR4_SM12
 #define LF_F8L128_RR4_SM12 2

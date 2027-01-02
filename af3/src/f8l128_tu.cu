@@ -1098,6 +1098,15 @@ bool readyRR4() {
     return false;
   }
   if (maj != 12 || min != 0 || (LF_F8L128_RR4_SM12 == 2 && sms != 188) || (size_t)maxSmem < SMEM_RR4) return false;
+#if LF_F8L128_RR4_SM12 == 2
+  // The 600 W Server Edition has 188 SMs too but is slower with four rows, as is the RTX 5090 (#2477).
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (!std::strstr(prop.name, "PRO 6000") || !std::strstr(prop.name, "Workstation")) return false;
+#endif
   return prepKernelRR4((const void*)flash8L128RR4Sm12K<false, true,  true>,  (size_t)maxSmem) &&
          prepKernelRR4((const void*)flash8L128RR4Sm12K<true,  true,  true>,  (size_t)maxSmem) &&
          prepKernelRR4((const void*)flash8L128RR4Sm12K<false, false, true>,  (size_t)maxSmem) &&
