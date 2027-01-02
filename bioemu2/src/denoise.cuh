@@ -408,7 +408,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   if (GEMM_HALF) (void)prepareS2Q70Slab(SM + "layers/coupling/s_to_q_mixer/", d.layers, s2qI);
 #endif
 #if LF_BE2_S2Q_SM80
-  if (GEMM_HALF) (void)prepareS2Q80Slab(SM + "layers/coupling/s_to_q_mixer/", d.layers, s2qI);
+  if (GEMM_HALF && be2_s2q80::acceptsDevice(ccOf())) (void)prepareS2Q80Slab(SM + "layers/coupling/s_to_q_mixer/", d.layers, s2qI);
 #else
   (void)s2qI;
 #endif

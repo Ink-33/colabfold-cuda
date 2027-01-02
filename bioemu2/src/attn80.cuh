@@ -16,9 +16,12 @@
 #error "LF_BE2_ATTN_SM80 must be 0, 1 or 2"
 #endif
 
-// Opt-in switch to enable the sm_80 exact 16-bit denoiser attention kernels on Ada (sm_89) and Blackwell (sm_120).
+// Measured on RTX 4090 and L40S. An explicit 1 still includes sm_120.
 #ifndef LF_BE2_ATTN_MMA89
-#define LF_BE2_ATTN_MMA89 0
+#define LF_BE2_ATTN_MMA89 1
+#define LF_BE2_ATTN_MMA89_AUTO 1
+#else
+#define LF_BE2_ATTN_MMA89_AUTO 0
 #endif
 #if LF_BE2_ATTN_MMA89 != 0 && LF_BE2_ATTN_MMA89 != 1
 #error "LF_BE2_ATTN_MMA89 must be 0 or 1"
@@ -44,7 +47,7 @@ namespace be2_attn80 {
 
 inline constexpr bool acceptsDevice(int cc) {
   return cc == 80 || cc == 86 || (LF_BE2_ATTN_SM80 == 1 && cc > 80 && cc < 89) ||
-         (LF_BE2_ATTN_MMA89 && (cc == 89 || cc == 120));
+         (LF_BE2_ATTN_MMA89 && (cc == 89 || (!LF_BE2_ATTN_MMA89_AUTO && cc == 120)));
 }
 
 bool launchWindow(const half* qkvg, const float* qBias, const float* bias, const int* pad,

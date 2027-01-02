@@ -11,7 +11,7 @@
 
 namespace be2_attn80 {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || (LF_BE2_ATTN_SM80 == 1 && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890) || (LF_BE2_ATTN_MMA89 && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || (LF_BE2_ATTN_SM80 == 1 && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890) || (LF_BE2_ATTN_MMA89 && (__CUDA_ARCH__ == 890 || (!LF_BE2_ATTN_MMA89_AUTO && __CUDA_ARCH__ == 1200))))
 #define LF_BE2_ATTN_SM80_DEV 1
 #else
 #define LF_BE2_ATTN_SM80_DEV 0
@@ -554,7 +554,7 @@ bool probeKernel(K fn, size_t smem, int threads, int cc, int optinSmem) {
   const bool archOk = (cc == 89)
       ? (LF_BE2_ATTN_MMA89 && a.binaryVersion == 89 && a.ptxVersion >= 89)
       : (cc == 120)
-          ? (LF_BE2_ATTN_MMA89 && a.ptxVersion >= 120)
+          ? (LF_BE2_ATTN_MMA89 && !LF_BE2_ATTN_MMA89_AUTO && a.ptxVersion >= 120)
           : (a.ptxVersion >= 80 && a.ptxVersion < 89 && a.binaryVersion >= 80 && a.binaryVersion <= cc);
   if (a.numRegs <= 4 || a.maxThreadsPerBlock < threads || !archOk) {
     return false;

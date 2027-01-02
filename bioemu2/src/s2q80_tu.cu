@@ -1,12 +1,12 @@
 // s2q80_tu.cu - Dedicated TU for BioEmu-2 Ampere (sm_80..sm_87) packed-weight s2qAtomSwigluK kernels.
-// Compiles cleanly on sm_75, sm_80..sm_87, sm_89, sm_90a, sm_100a, sm_120a (empty stubs outside [800, 890)).
+// Emit native bodies for the selected targets only. Other images hold stubs.
 #include "s2q80.h"
 #if LF_BE2_S2Q_SM80
 
 namespace be2_s2q80 {
 
-#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || \
-    (LF_BE2_S2Q_SM89 && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)))
+#if defined(__CUDA_ARCH__) && ((!LF_BE2_S2Q_ADA_AUTO && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || \
+    (LF_BE2_S2Q_SM89 && (__CUDA_ARCH__ == 890 || (!LF_BE2_S2Q_ADA_AUTO && __CUDA_ARCH__ == 1200))))
 #define LF_BE2_S2Q_SM80_DEV 1
 static __global__ void __launch_bounds__(32) s2q80ProbeK() {}
 #else
@@ -682,8 +682,7 @@ Ready ready() {
     return out;
   }
   const int cc = maj * 10 + min;
-  const bool ccOk = (cc >= 80 && cc < 89) || (LF_BE2_S2Q_SM89 && (cc == 89 || cc == 120));
-  if (!ccOk) return out;
+  if (!acceptsDevice(cc)) return out;
   // On CUDA 13, -arch=sm_89 reports ptxVersion=90 with binaryVersion=89 (cf. fg2rl2_tu.cu:754-757).
   auto attrOk = [&](const cudaFuncAttributes& a) {
     if (a.localSizeBytes != 0) return false;

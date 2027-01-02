@@ -3,13 +3,21 @@
 //   - V5 (s2qPersistV5K): persistent-weight Ws[128x128] sample-looping CTA with register-pinned
 //     h12Vb (V, B) across S samples (for S >= 4 && N > 1024)
 // Both kernels are bit-exact to stock be2::s2qAtomSwigluK and preserve NaN/+-Inf propagation.
-// Default-OFF; enable with --define=LF_BE2_S2Q_SM80=1.
+// Default: Ada only. An explicit SM80=1 selects Ampere, SM80=1 plus SM89=1
+// also selects Ada and sm_120 as before. Either explicit 0 cancels automatic selection.
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 
+#if !defined(LF_BE2_S2Q_SM80) && !defined(LF_BE2_S2Q_SM89)
+#define LF_BE2_S2Q_ADA_AUTO 1
+#define LF_BE2_S2Q_SM80 1
+#define LF_BE2_S2Q_SM89 1
+#else
+#define LF_BE2_S2Q_ADA_AUTO 0
+#endif
 #ifndef LF_BE2_S2Q_SM80
 #define LF_BE2_S2Q_SM80 0
 #endif
@@ -31,6 +39,11 @@
 #error "LF_BE2_S2Q_BM32 must be 0 or 1"
 #endif
 namespace be2_s2q80 {
+
+inline constexpr bool acceptsDevice(int cc) {
+  if (LF_BE2_S2Q_ADA_AUTO) return cc == 89;
+  return (cc >= 80 && cc < 89) || (LF_BE2_S2Q_SM89 && (cc == 89 || cc == 120));
+}
 
 struct Ready {
   bool v1 = false;

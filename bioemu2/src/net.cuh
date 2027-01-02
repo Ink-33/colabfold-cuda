@@ -1987,8 +1987,7 @@ inline bool prepareS2Q80Slab(const std::string& p, int layers, int I) {
   if (cache.declined) return false;
   if (layers <= 0 || I <= 0 || (I & 7) != 0 || (2 * I) % 128 != 0 || (2 * I) / 128 > 65535) return false;
   const int cc = ccOf();
-  const bool ccOk = (cc >= 80 && cc < 89) || (LF_BE2_S2Q_SM89 && (cc == 89 || cc == 120));
-  if (!ccOk) { cache.decline(); return false; }
+  if (!be2_s2q80::acceptsDevice(cc)) { cache.decline(); return false; }
 
   struct LayerSpec { const float* w1; const float* w2; const half** slot; };
   std::vector<LayerSpec> uniq;
@@ -2542,7 +2541,7 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
     if (!attr) { smemAttr(s2qAtomSwigluK, S2Q_SMEM); attr = true; }
   }
 #if LF_BE2_S2Q_SM80
-  const half* w12Atom80 = useFused ? lookupS2Q80(w1Ptr, w("fc2/weight"), I) : nullptr;
+  const half* w12Atom80 = useFused && be2_s2q80::acceptsDevice(ccOf()) ? lookupS2Q80(w1Ptr, w("fc2/weight"), I) : nullptr;
   const be2_s2q80::Ready s2q80R = w12Atom80 ? S2Q80_SLAB.readyState : be2_s2q80::Ready{};
 #endif
 #if LF_BE2_S2Q_SM90

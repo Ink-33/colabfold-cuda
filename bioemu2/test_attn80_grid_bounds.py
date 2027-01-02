@@ -347,8 +347,8 @@ int main() {
       {4, 89,  89,  90,  true},   // CUDA 13 reports ptxVersion=90 with binaryVersion=89
       {5, 89,  80,  80,  false},
       {6, 89,  89,  80,  false},
-      {7, 120, 120, 120, true},
-      {8, 120, 120, 130, true},
+      {7, 120, 120, 120, !LF_BE2_ATTN_MMA89_AUTO},
+      {8, 120, 120, 130, !LF_BE2_ATTN_MMA89_AUTO},
       {9, 120, 80,  80,  false},  // reject JIT fallback from sm_80
   };
   for (const auto& ac : archCases) {
@@ -373,6 +373,7 @@ int main() {
   CHECK(be2_attn80_test::gLaunches.size() == 1u &&
         be2_attn80_test::gLaunches[0].kernel == "windowAttentionSm80K<2, 3>" &&
         be2_attn80_test::gLaunches[0].grid.z == 8u);
+#if !LF_BE2_ATTN_MMA89_AUTO
   be2_attn80_test::gDev = 7;
   be2_attn80_test::gBinaryVersion = 120;
   be2_attn80_test::gPtxVersion = 120;
@@ -381,6 +382,7 @@ int main() {
   CHECK(be2_attn80_test::gLaunches.size() == 1u &&
         be2_attn80_test::gLaunches[0].kernel == "windowAttentionSm80K<4, 2>" &&
         be2_attn80_test::gLaunches[0].grid.z == 4u);
+#endif
   be2_attn80_test::gBinaryVersion = 80;
   be2_attn80_test::gPtxVersion = 80;
 #endif
@@ -467,6 +469,12 @@ class TestAttn80GridBounds(unittest.TestCase):
     def test_cpp20_wrapv(self):
         self._compile_and_run([
             "-std=c++20", "-O2", "-fwrapv", "-Wall", "-Wextra", "-Werror",
+        ])
+
+    def test_cpp20_mma89_disabled(self):
+        self._compile_and_run([
+            "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-DLF_BE2_ATTN_MMA89=0",
         ])
 
     def test_cpp20_mma89_enabled(self):
