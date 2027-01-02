@@ -80,6 +80,7 @@ inline void lmPairRows(const float*, int, int, int, int, float*) {
 #include "../../cpp/featurise/run_flags.h"
 #include "select.cuh"
 #include "swiglu.cuh"
+#include "jacobian.h"
 
 #ifndef LF_MSAP_OPM_WARP_EPILOGUE
 #define LF_MSAP_OPM_WARP_EPILOGUE 1
@@ -865,41 +866,7 @@ inline void variantPass(const int* tokD, int B, int S, int L, const int* shifted
     lmHead(q, L, logits + (size_t)b * L * 26);
   }
 }
-// the notebook's jac_to_con(J, symm_before=False, symm_after=True): J [L][K][L][20] centred along each axis in turn, the
-// Frobenius norm over the amino acids, symmetrised, the diagonal removed, APC, the diagonal removed again
-inline std::vector<float> jacobianContacts(std::vector<double>& X, int L, int K) {
-  const size_t A = 20;
-  auto at = [&](size_t i, size_t k, size_t j, size_t a) -> double& { return X[((i * K + k) * L + j) * A + a]; };
-  const size_t dims[4] = { (size_t)L, (size_t)K, (size_t)L, A };
-  for (int ax = 0; ax < 4; ++ax) {
-    if (dims[ax] <= 1) continue;
-    // the mean over axis ax, indexed by the other three
-    std::vector<double> mean(X.size() / dims[ax], 0.0);
-    auto key = [&](size_t i, size_t k, size_t j, size_t a) {
-      size_t idx[4] = { i, k, j, a }, r = 0;
-      for (int d = 0; d < 4; ++d) if (d != ax) r = r * dims[d] + idx[d];
-      return r;
-    };
-    for (size_t i = 0; i < dims[0]; ++i) for (size_t k = 0; k < dims[1]; ++k) for (size_t j = 0; j < dims[2]; ++j)
-      for (size_t a = 0; a < A; ++a) mean[key(i, k, j, a)] += at(i, k, j, a);
-    for (double& v : mean) v /= dims[ax];
-    for (size_t i = 0; i < dims[0]; ++i) for (size_t k = 0; k < dims[1]; ++k) for (size_t j = 0; j < dims[2]; ++j)
-      for (size_t a = 0; a < A; ++a) at(i, k, j, a) -= mean[key(i, k, j, a)];
-  }
-  std::vector<double> c((size_t)L * L, 0.0);
-  for (size_t i = 0; i < (size_t)L; ++i) for (size_t k = 0; k < (size_t)K; ++k) for (size_t j = 0; j < (size_t)L; ++j)
-    for (size_t a = 0; a < A; ++a) { double v = at(i, k, j, a); c[i * L + j] += v * v; }
-  for (double& v : c) v = std::sqrt(v);
-  std::vector<double> sym((size_t)L * L);
-  for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) sym[(size_t)i * L + j] = c[(size_t)i * L + j] + c[(size_t)j * L + i];
-  for (int i = 0; i < L; ++i) sym[(size_t)i * L + i] = 0;
-  std::vector<double> row(L, 0.0); double total = 0;
-  for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j) { row[i] += sym[(size_t)i * L + j]; total += sym[(size_t)i * L + j]; }
-  std::vector<float> out((size_t)L * L);
-  for (int i = 0; i < L; ++i) for (int j = 0; j < L; ++j)
-    out[(size_t)i * L + j] = (i == j || total == 0.0) ? 0.f : (float)(sym[(size_t)i * L + j] - row[i] * row[j] / total);   // (row sums = column sums)
-  return out;
-}
+// jacobianContacts (jac_to_con): extracted to pure-host header jacobian.h.
 
 // --stages: each stage's device time, from events around it (no synchronisation inside the pass)
 struct StageTimes {
