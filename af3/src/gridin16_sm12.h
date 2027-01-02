@@ -14,7 +14,10 @@
 #include <cstdint>
 
 #ifndef LF_GRIDIN16_TMA_SM12
-#define LF_GRIDIN16_TMA_SM12 0
+#define LF_GRIDIN16_TMA_SM12 1
+#define LF_GRIDIN16_TMA_SM12_AUTO 1
+#else
+#define LF_GRIDIN16_TMA_SM12_AUTO 0
 #endif
 #if LF_GRIDIN16_TMA_SM12 != 0 && LF_GRIDIN16_TMA_SM12 != 1
 #error "LF_GRIDIN16_TMA_SM12 must be 0 or 1"

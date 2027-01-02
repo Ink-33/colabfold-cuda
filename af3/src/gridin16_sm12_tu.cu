@@ -645,7 +645,7 @@ static int initMaskDev(int dev, cudaStream_t stream) {
     sMaskCache[dev].store(-1, std::memory_order_release);
     return 0;
   }
-  if (maj != 12 || (min != 0 && min != 1) || sms < LF_GRIDIN16_TMA_SM12_MIN_SMS) {
+  if (LF_GRIDIN16_TMA_SM12_AUTO ? (maj != 12 || min != 0 || sms != 188) : (maj != 12 || (min != 0 && min != 1) || sms < LF_GRIDIN16_TMA_SM12_MIN_SMS)) {
     sMaskCache[dev].store(-1, std::memory_order_release);
     return 0;
   }
