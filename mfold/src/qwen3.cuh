@@ -34,6 +34,13 @@
 #error "LF_MFOLD_GQA_16R must be 0 or 1"
 #endif
 
+#ifndef LF_MFOLD_GQA_8R
+#define LF_MFOLD_GQA_8R LF_MFOLD_GQA_16R
+#endif
+#if LF_MFOLD_GQA_8R != 0 && LF_MFOLD_GQA_8R != 1
+#error "LF_MFOLD_GQA_8R must be 0 or 1"
+#endif
+
 namespace mfold {
 
 struct Config {
@@ -412,8 +419,8 @@ __global__ void attnGqa4TwoRowsK(const float* __restrict__ qkv, const float* __r
 }
 #endif
 
-#if LF_MFOLD_GQA_16R
-__device__ __forceinline__ void gqa16CpAsyncCg16(void* smemPtr, const void* globPtr) {
+#if LF_MFOLD_GQA_16R || LF_MFOLD_GQA_8R
+__device__ __forceinline__ void gqaCpAsyncCg16(void* smemPtr, const void* globPtr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smemPtr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(globPtr));
@@ -421,19 +428,323 @@ __device__ __forceinline__ void gqa16CpAsyncCg16(void* smemPtr, const void* glob
   *reinterpret_cast<float4*>(smemPtr) = *reinterpret_cast<const float4*>(globPtr);
 #endif
 }
-__device__ __forceinline__ void gqa16CpAsyncCommit() {
+__device__ __forceinline__ void gqaCpAsyncCommit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n");
 #endif
 }
-__device__ __forceinline__ void gqa16CpAsyncWait0() {
+__device__ __forceinline__ void gqaCpAsyncWait0() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.wait_group 0;\n");
 #endif
 }
+#endif
 
+#if LF_MFOLD_GQA_8R
+// 8 rows x 4 GQA heads share each 64-key K/V tile (49 KiB dynamic smem, 0 static smem; fits on >=64 KiB GPUs).
+// 128 threads = 8 half-warps of 16 lanes; each half-warp owns 1 row x 4 GQA heads (RM=4) x 4 keys/dims (RN=4).
+// Grid is (kvHeads, blocks(rows, 8)) with reversed y so longest-prefix CTAs launch first across all KV heads.
+// Preserves attnGqa4K's 64-key tile maxima, sequential FMA order, and exact FP32 division (0-ULP bit-exact).
+inline constexpr size_t ATTN_GQA8_SMEM = (64 * 68 + 64 * 64 + 8 * 64 * 4 + 8 * 64 * 4) * sizeof(float);
+
+__global__ void __launch_bounds__(128, 4)
+attnGqa4EightRowsK(const float* __restrict__ qkv, const float* __restrict__ K, const float* __restrict__ V,
+                   float* __restrict__ out, const int* __restrict__ limit, const int* __restrict__ own,
+                   int rows, int heads, int qStride, int kStride, float scale) {
+  constexpr int D = 64, GROUP = 4, KSTR = 68, ROWS_CTA = 8, KR_STEP = 8;
+  const int tid = threadIdx.x, hw = tid >> 4, t = tid & 15, hwLane0 = tid & 16;
+  // Swapped LPT grid: kh on x, longest prefix first on y across all KV heads.
+  const int bx = gridDim.y - 1 - blockIdx.y, firstRow = bx * ROWS_CTA, kh = blockIdx.x;
+  const int r = firstRow + hw;
+  const int lim = r < rows ? limit[r] : 0;
+  const int mine = (own && r < rows) ? own[r] : -1;
+  // Ignore out-of-bounds tail rows in warpMinLim so live rows in the final CTA keep the fast path.
+  const int limEff = r < rows ? lim : 0x7fffffff;
+  const int warpMinLim = min(limEff, __shfl_xor_sync(0xffffffffu, limEff, 16));
+
+  extern __shared__ float smem[];
+  float* sK = smem;
+  float* sV = sK + D * KSTR;
+  float* sQ = sV + D * D;
+  float* sW = sQ + ROWS_CTA * D * 4;
+  int* shMaxLim = reinterpret_cast<int*>(sW);
+  if (tid == 0) *shMaxLim = 0;
+  __syncthreads();
+  if (tid < ROWS_CTA && firstRow + tid < rows) atomicMax(shMaxLim, limit[firstRow + tid]);
+
+  float* sQhw = sQ + hw * (D * 4);
+  float* sWhw = sW + hw * (D * 4);
+  #pragma unroll
+  for (int g = 0; g < 4; ++g) {
+    float4 q4 = r < rows ? *reinterpret_cast<const float4*>(qkv + (size_t)r * qStride + (size_t)(kh * GROUP + g) * D + t * 4)
+                         : make_float4(0.f, 0.f, 0.f, 0.f);
+    sQhw[(t * 4 + 0) * 4 + g] = q4.x;
+    sQhw[(t * 4 + 1) * 4 + g] = q4.y;
+    sQhw[(t * 4 + 2) * 4 + g] = q4.z;
+    sQhw[(t * 4 + 3) * 4 + g] = q4.w;
+  }
+  __syncthreads();
+
+  const int maxLim = *shMaxLim, tiles = (maxLim + D - 1) / D;
+  const size_t khOff = (size_t)kh * D;
+  const int kr0 = tid >> 4, d4 = (tid & 15) << 2;
+  const size_t gRowStep = (size_t)KR_STEP * (size_t)kStride;
+  const size_t tileGStep = (size_t)D * (size_t)kStride;
+
+  auto issueFull = [&](const float* baseSrc, float* baseDst, int dstStride) {
+    const float* gp = baseSrc;
+    float* sp = baseDst;
+    const int sStep = KR_STEP * dstStride;
+    #pragma unroll
+    for (int s = 0; s < D / KR_STEP; ++s) { gqaCpAsyncCg16(sp, gp); gp += gRowStep; sp += sStep; }
+    gqaCpAsyncCommit();
+  };
+  auto issuePartial = [&](const float* baseSrc, float* baseDst, int dstStride, int count) {
+    const float* gp = baseSrc;
+    float* sp = baseDst;
+    const int sStep = KR_STEP * dstStride;
+    #pragma unroll
+    for (int s = 0; s < D / KR_STEP; ++s) {
+      if (kr0 + s * KR_STEP < count) gqaCpAsyncCg16(sp, gp);
+      gp += gRowStep;
+      sp += sStep;
+    }
+    gqaCpAsyncCommit();
+  };
+
+  const float* Kbase = K + khOff + (size_t)kr0 * kStride + d4;
+  const float* Vbase = V + khOff + (size_t)kr0 * kStride + d4;
+  float* sKdst = sK + kr0 * KSTR + d4;
+  float* sVdst = sV + kr0 * D + d4;
+
+  if (tiles > 0) {
+    if (maxLim >= D) issueFull(Kbase, sKdst, KSTR);
+    else issuePartial(Kbase, sKdst, KSTR, maxLim);
+  }
+
+  float acc[4][4];
+  #pragma unroll
+  for (int g = 0; g < 4; ++g) { acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.f; }
+  float mRun[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  float lRun[4] = {0.f, 0.f, 0.f, 0.f};
+
+  for (int tile = 0; tile < tiles; ++tile) {
+    const int k0 = tile * D;
+    const size_t tileOff = (size_t)tile * tileGStep;
+    const bool tileFullCta = (k0 + D <= maxLim);
+    gqaCpAsyncWait0();
+    __syncthreads();
+
+    if (tileFullCta) issueFull(Vbase + tileOff, sVdst, D);
+    else issuePartial(Vbase + tileOff, sVdst, D, maxLim - k0);
+
+    const bool warpFull = tileFullCta && (warpMinLim >= k0 + D);
+    const int n = max(0, min(D, lim - k0));
+
+    if (warpFull) {
+      float dot[4][4];
+      #pragma unroll
+      for (int g = 0; g < 4; ++g) { dot[g][0] = dot[g][1] = dot[g][2] = dot[g][3] = 0.f; }
+      #pragma unroll 2
+      for (int i = 0; i < D; i += 4) {
+        float4 k0v = *reinterpret_cast<const float4*>(sK + (t + 0) * KSTR + i);
+        float4 k1v = *reinterpret_cast<const float4*>(sK + (t + 16) * KSTR + i);
+        float4 k2v = *reinterpret_cast<const float4*>(sK + (t + 32) * KSTR + i);
+        float4 k3v = *reinterpret_cast<const float4*>(sK + (t + 48) * KSTR + i);
+        auto step4 = [&](int u, float kv0, float kv1, float kv2, float kv3) {
+          float4 qa = *reinterpret_cast<const float4*>(sQhw + (i + u) * 4);
+          dot[0][0] += qa.x * kv0; dot[0][1] += qa.x * kv1; dot[0][2] += qa.x * kv2; dot[0][3] += qa.x * kv3;
+          dot[1][0] += qa.y * kv0; dot[1][1] += qa.y * kv1; dot[1][2] += qa.y * kv2; dot[1][3] += qa.y * kv3;
+          dot[2][0] += qa.z * kv0; dot[2][1] += qa.z * kv1; dot[2][2] += qa.z * kv2; dot[2][3] += qa.z * kv3;
+          dot[3][0] += qa.w * kv0; dot[3][1] += qa.w * kv1; dot[3][2] += qa.w * kv2; dot[3][3] += qa.w * kv3;
+        };
+        step4(0, k0v.x, k1v.x, k2v.x, k3v.x);
+        step4(1, k0v.y, k1v.y, k2v.y, k3v.y);
+        step4(2, k0v.z, k1v.z, k2v.z, k3v.z);
+        step4(3, k0v.w, k1v.w, k2v.w, k3v.w);
+      }
+      float mx[4];
+      #pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        dot[g][0] *= scale; dot[g][1] *= scale; dot[g][2] *= scale; dot[g][3] *= scale;
+        mx[g] = fmaxf(fmaxf(dot[g][0], dot[g][1]), fmaxf(dot[g][2], dot[g][3]));
+      }
+      #pragma unroll
+      for (int o = 8; o; o >>= 1) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) mx[g] = fmaxf(mx[g], __shfl_xor_sync(0xffffffffu, mx[g], o));
+      }
+      int changed = 0;
+      #pragma unroll
+      for (int g = 0; g < 4; ++g) changed |= (mx[g] > mRun[g]);
+      if (__any_sync(0xffffffffu, changed)) {
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          float mNew = fmaxf(mRun[g], mx[g]);
+          if (mNew != mRun[g]) {
+            float corr = (mNew == -INFINITY) ? 1.f : __expf(mRun[g] - mNew);
+            acc[g][0] *= corr; acc[g][1] *= corr; acc[g][2] *= corr; acc[g][3] *= corr;
+            lRun[g] *= corr;
+            mRun[g] = mNew;
+          }
+        }
+      }
+      int allFin = (mRun[0] != -INFINITY) & (mRun[1] != -INFINITY) & (mRun[2] != -INFINITY) & (mRun[3] != -INFINITY);
+      if (__all_sync(0xffffffffu, allFin)) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          *reinterpret_cast<float4*>(sWhw + (t + k * 16) * 4) = make_float4(
+              __expf(dot[0][k] - mRun[0]), __expf(dot[1][k] - mRun[1]),
+              __expf(dot[2][k] - mRun[2]), __expf(dot[3][k] - mRun[3]));
+        }
+      } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          *reinterpret_cast<float4*>(sWhw + (t + k * 16) * 4) = make_float4(
+              mRun[0] == -INFINITY ? 0.f : __expf(dot[0][k] - mRun[0]),
+              mRun[1] == -INFINITY ? 0.f : __expf(dot[1][k] - mRun[1]),
+              mRun[2] == -INFINITY ? 0.f : __expf(dot[2][k] - mRun[2]),
+              mRun[3] == -INFINITY ? 0.f : __expf(dot[3][k] - mRun[3]));
+        }
+      }
+    } else {
+      float dot[4][4];
+      #pragma unroll
+      for (int g = 0; g < 4; ++g) { dot[g][0] = dot[g][1] = dot[g][2] = dot[g][3] = 0.f; }
+      const bool v0 = (t + 0) < n, v1 = (t + 16) < n, v2 = (t + 32) < n, v3 = (t + 48) < n;
+      if (n > 0) {
+        for (int i = 0; i < D; i += 4) {
+          float4 k0v = v0 ? *reinterpret_cast<const float4*>(sK + (t + 0) * KSTR + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+          float4 k1v = v1 ? *reinterpret_cast<const float4*>(sK + (t + 16) * KSTR + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+          float4 k2v = v2 ? *reinterpret_cast<const float4*>(sK + (t + 32) * KSTR + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+          float4 k3v = v3 ? *reinterpret_cast<const float4*>(sK + (t + 48) * KSTR + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+          auto step4 = [&](int u, float kv0, float kv1, float kv2, float kv3) {
+            float4 qa = *reinterpret_cast<const float4*>(sQhw + (i + u) * 4);
+            dot[0][0] += qa.x * kv0; dot[0][1] += qa.x * kv1; dot[0][2] += qa.x * kv2; dot[0][3] += qa.x * kv3;
+            dot[1][0] += qa.y * kv0; dot[1][1] += qa.y * kv1; dot[1][2] += qa.y * kv2; dot[1][3] += qa.y * kv3;
+            dot[2][0] += qa.z * kv0; dot[2][1] += qa.z * kv1; dot[2][2] += qa.z * kv2; dot[2][3] += qa.z * kv3;
+            dot[3][0] += qa.w * kv0; dot[3][1] += qa.w * kv1; dot[3][2] += qa.w * kv2; dot[3][3] += qa.w * kv3;
+          };
+          step4(0, k0v.x, k1v.x, k2v.x, k3v.x);
+          step4(1, k0v.y, k1v.y, k2v.y, k3v.y);
+          step4(2, k0v.z, k1v.z, k2v.z, k3v.z);
+          step4(3, k0v.w, k1v.w, k2v.w, k3v.w);
+        }
+      }
+      float wOut[4][4];
+      #pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        float s0 = v0 ? dot[g][0] * scale : -INFINITY;
+        float s1 = v1 ? dot[g][1] * scale : -INFINITY;
+        float s2 = v2 ? dot[g][2] * scale : -INFINITY;
+        float s3 = v3 ? dot[g][3] * scale : -INFINITY;
+        float mx = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+        #pragma unroll
+        for (int o = 8; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        float mNew = fmaxf(mRun[g], mx);
+        if (n > 0 && mNew != mRun[g]) {
+          float corr = mNew == -INFINITY ? 1.f : __expf(mRun[g] - mNew);
+          acc[g][0] *= corr; acc[g][1] *= corr; acc[g][2] *= corr; acc[g][3] *= corr;
+          lRun[g] *= corr;
+          mRun[g] = mNew;
+        }
+        wOut[0][g] = (n > 0 && s0 != -INFINITY) ? __expf(s0 - mNew) : 0.f;
+        wOut[1][g] = (n > 0 && s1 != -INFINITY) ? __expf(s1 - mNew) : 0.f;
+        wOut[2][g] = (n > 0 && s2 != -INFINITY) ? __expf(s2 - mNew) : 0.f;
+        wOut[3][g] = (n > 0 && s3 != -INFINITY) ? __expf(s3 - mNew) : 0.f;
+      }
+      #pragma unroll
+      for (int k = 0; k < 4; ++k)
+        *reinterpret_cast<float4*>(sWhw + (t + k * 16) * 4) = make_float4(wOut[k][0], wOut[k][1], wOut[k][2], wOut[k][3]);
+    }
+
+    gqaCpAsyncWait0();
+    __syncthreads();
+
+    if (tile + 1 < tiles) {
+      int kNext = (tile + 1) * D;
+      size_t nextOff = (size_t)(tile + 1) * tileGStep;
+      if (kNext + D <= maxLim) issueFull(Kbase + nextOff, sKdst, KSTR);
+      else issuePartial(Kbase + nextOff, sKdst, KSTR, maxLim - kNext);
+    }
+
+    if (warpFull) {
+      float4 vCur = *reinterpret_cast<const float4*>(sV + 0 * D + t * 4);
+      float4 wCur = *reinterpret_cast<const float4*>(sWhw + 0 * 4);
+      #pragma unroll 4
+      for (int i = 0; i < D; ++i) {
+        float4 vNxt, wNxt;
+        if (i + 1 < D) {
+          vNxt = *reinterpret_cast<const float4*>(sV + (i + 1) * D + t * 4);
+          wNxt = *reinterpret_cast<const float4*>(sWhw + (i + 1) * 4);
+        }
+        lRun[0] += wCur.x; lRun[1] += wCur.y; lRun[2] += wCur.z; lRun[3] += wCur.w;
+        acc[0][0] += wCur.x * vCur.x; acc[0][1] += wCur.x * vCur.y; acc[0][2] += wCur.x * vCur.z; acc[0][3] += wCur.x * vCur.w;
+        acc[1][0] += wCur.y * vCur.x; acc[1][1] += wCur.y * vCur.y; acc[1][2] += wCur.y * vCur.z; acc[1][3] += wCur.y * vCur.w;
+        acc[2][0] += wCur.z * vCur.x; acc[2][1] += wCur.z * vCur.y; acc[2][2] += wCur.z * vCur.z; acc[2][3] += wCur.z * vCur.w;
+        acc[3][0] += wCur.w * vCur.x; acc[3][1] += wCur.w * vCur.y; acc[3][2] += wCur.w * vCur.z; acc[3][3] += wCur.w * vCur.w;
+        vCur = vNxt; wCur = wNxt;
+      }
+    } else if (n > 0) {
+      for (int i = 0; i < n; ++i) {
+        float4 vv = *reinterpret_cast<const float4*>(sV + i * D + t * 4);
+        float4 wv = *reinterpret_cast<const float4*>(sWhw + i * 4);
+        lRun[0] += wv.x; lRun[1] += wv.y; lRun[2] += wv.z; lRun[3] += wv.w;
+        acc[0][0] += wv.x * vv.x; acc[0][1] += wv.x * vv.y; acc[0][2] += wv.x * vv.z; acc[0][3] += wv.x * vv.w;
+        acc[1][0] += wv.y * vv.x; acc[1][1] += wv.y * vv.y; acc[1][2] += wv.y * vv.z; acc[1][3] += wv.y * vv.w;
+        acc[2][0] += wv.z * vv.x; acc[2][1] += wv.z * vv.y; acc[2][2] += wv.z * vv.z; acc[2][3] += wv.z * vv.w;
+        acc[3][0] += wv.w * vv.x; acc[3][1] += wv.w * vv.y; acc[3][2] += wv.w * vv.z; acc[3][3] += wv.w * vv.w;
+      }
+    }
+  }
+
+  if (own != nullptr) {
+    float4 vv = make_float4(0.f, 0.f, 0.f, 0.f);
+    float myDot = 0.f;
+    if (mine >= 0) {
+      const float* kp = K + (size_t)mine * kStride + khOff;
+      const float* vp = V + (size_t)mine * kStride + khOff;
+      vv = *reinterpret_cast<const float4*>(vp + t * 4);
+      if (t < 4) {
+        float d0 = 0.f;
+        for (int i = 0; i < D; ++i) d0 += sQhw[i * 4 + t] * kp[i];
+        myDot = d0;
+      }
+    }
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      float dotG = __shfl_sync(0xffffffffu, myDot, hwLane0 + g);
+      if (mine >= 0) {
+        float s = dotG * scale;
+        float mNew = fmaxf(mRun[g], s);
+        float corr = mNew == -INFINITY ? 1.f : __expf(mRun[g] - mNew);
+        float w = s == -INFINITY ? 0.f : __expf(s - mNew);
+        acc[g][0] = __fmaf_rn(w, vv.x, __fmul_rn(acc[g][0], corr));
+        acc[g][1] = __fmaf_rn(w, vv.y, __fmul_rn(acc[g][1], corr));
+        acc[g][2] = __fmaf_rn(w, vv.z, __fmul_rn(acc[g][2], corr));
+        acc[g][3] = __fmaf_rn(w, vv.w, __fmul_rn(acc[g][3], corr));
+        lRun[g] = __fadd_rn(__fmul_rn(lRun[g], corr), w);
+        mRun[g] = mNew;
+      }
+    }
+  }
+
+  if (r < rows) {
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      float lm = lRun[g];
+      float4 o4 = (lm == 0.f) ? make_float4(0.f, 0.f, 0.f, 0.f)
+                              : make_float4(acc[g][0] / lm, acc[g][1] / lm, acc[g][2] / lm, acc[g][3] / lm);
+      *reinterpret_cast<float4*>(out + ((size_t)r * heads + kh * GROUP + g) * D + t * 4) = o4;
+    }
+  }
+}
+#endif
+
+#if LF_MFOLD_GQA_16R
 // 16 rows x 4 GQA heads share each 64-key K/V tile (65 KiB dynamic smem, 0 static smem).
 // 128 threads = 8 half-warps of 16 lanes; each lane owns 2 rows x 4 GQA heads (RM=8) x 4 keys/dims (RN=4).
+// Grid is (kvHeads, blocks(rows, 16)) with reversed y so longest-prefix CTAs launch first across all KV heads.
 // Preserves attnGqa4K's 64-key tile maxima, sequential FMA order, and exact FP32 division (0-ULP bit-exact).
 inline constexpr size_t ATTN_GQA16_SMEM = (64 * 68 + 64 * 64 + 16 * 64 * 4 + 16 * 64 * 4) * sizeof(float);
 
@@ -443,12 +754,13 @@ attnGqa4SixteenRowsK(const float* __restrict__ qkv, const float* __restrict__ K,
                      int rows, int heads, int qStride, int kStride, float scale) {
   constexpr int D = 64, GROUP = 4, KSTR = 68, NHW = 8, ROWS_CTA = 16, KR_STEP = 8;
   const int tid = threadIdx.x, hw = tid >> 4, t = tid & 15, hwLane0 = tid & 16;
-  // Launch longest-prefix CTAs first so short causal-prefix CTAs fill tail waves.
-  const int bx = gridDim.x - 1 - blockIdx.x, firstRow = bx * ROWS_CTA, kh = blockIdx.y;
+  // Swapped LPT grid: kh on x, longest prefix first on y across all KV heads.
+  const int bx = gridDim.y - 1 - blockIdx.y, firstRow = bx * ROWS_CTA, kh = blockIdx.x;
   const int r0 = firstRow + hw * 2, r1 = r0 + 1;
   const int lim0 = r0 < rows ? limit[r0] : 0, lim1 = r1 < rows ? limit[r1] : 0;
   const int own0 = (own && r0 < rows) ? own[r0] : -1, own1 = (own && r1 < rows) ? own[r1] : -1;
-  const int hwMinLim = min(lim0, lim1);
+  // Ignore out-of-bounds tail rows in warpMinLim so live rows in the final CTA keep the fast path.
+  const int hwMinLim = min(r0 < rows ? lim0 : 0x7fffffff, r1 < rows ? lim1 : 0x7fffffff);
   const int warpMinLim = min(hwMinLim, __shfl_xor_sync(0xffffffffu, hwMinLim, 16));
 
   extern __shared__ float smem[];
@@ -486,8 +798,8 @@ attnGqa4SixteenRowsK(const float* __restrict__ qkv, const float* __restrict__ K,
     float* sp = baseDst;
     const int sStep = KR_STEP * dstStride;
     #pragma unroll
-    for (int s = 0; s < D / KR_STEP; ++s) { gqa16CpAsyncCg16(sp, gp); gp += gRowStep; sp += sStep; }
-    gqa16CpAsyncCommit();
+    for (int s = 0; s < D / KR_STEP; ++s) { gqaCpAsyncCg16(sp, gp); gp += gRowStep; sp += sStep; }
+    gqaCpAsyncCommit();
   };
   auto issuePartial = [&](const float* baseSrc, float* baseDst, int dstStride, int count) {
     const float* gp = baseSrc;
@@ -495,11 +807,11 @@ attnGqa4SixteenRowsK(const float* __restrict__ qkv, const float* __restrict__ K,
     const int sStep = KR_STEP * dstStride;
     #pragma unroll
     for (int s = 0; s < D / KR_STEP; ++s) {
-      if (kr0 + s * KR_STEP < count) gqa16CpAsyncCg16(sp, gp);
+      if (kr0 + s * KR_STEP < count) gqaCpAsyncCg16(sp, gp);
       gp += gRowStep;
       sp += sStep;
     }
-    gqa16CpAsyncCommit();
+    gqaCpAsyncCommit();
   };
 
   const float* Kbase = K + khOff + (size_t)kr0 * kStride + d4;
@@ -524,15 +836,15 @@ attnGqa4SixteenRowsK(const float* __restrict__ qkv, const float* __restrict__ K,
     const int k0 = tile * D;
     const size_t tileOff = (size_t)tile * tileGStep;
     const bool tileFullCta = (k0 + D <= maxLim);
-    gqa16CpAsyncWait0();
+    gqaCpAsyncWait0();
     __syncthreads();
 
     if (tileFullCta) issueFull(Vbase + tileOff, sVdst, D);
     else issuePartial(Vbase + tileOff, sVdst, D, maxLim - k0);
 
     // Compare warpMinLim directly against k0 + D (avoid testing clamped n == D, which hits a ptxas 12.6
-    // sm_90a VIMNMX.RELU predicate-aliasing miscompile).
-    const bool warpFull = (warpMinLim >= k0 + D);
+    // sm_90a VIMNMX.RELU predicate-aliasing miscompile). Also require tileFullCta for all-OOB tail warps.
+    const bool warpFull = tileFullCta && (warpMinLim >= k0 + D);
     const int n0 = max(0, min(D, lim0 - k0));
     const int n1 = max(0, min(D, lim1 - k0));
     const int nMax = max(n0, n1);
@@ -575,30 +887,50 @@ attnGqa4SixteenRowsK(const float* __restrict__ qkv, const float* __restrict__ K,
         #pragma unroll
         for (int m = 0; m < 8; ++m) mx[m] = fmaxf(mx[m], __shfl_xor_sync(0xffffffffu, mx[m], o));
       }
+      int changed = 0;
       #pragma unroll
-      for (int m = 0; m < 8; ++m) {
-        float mNew = fmaxf(mRun[m], mx[m]);
-        if (mNew != mRun[m]) {
-          float corr = (mNew == -INFINITY) ? 1.f : __expf(mRun[m] - mNew);
-          acc[m][0] *= corr; acc[m][1] *= corr; acc[m][2] *= corr; acc[m][3] *= corr;
-          if (t == m) lMine *= corr;
-          mRun[m] = mNew;
+      for (int m = 0; m < 8; ++m) changed |= (mx[m] > mRun[m]);
+      if (__any_sync(0xffffffffu, changed)) {
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+          float mNew = fmaxf(mRun[m], mx[m]);
+          if (mNew != mRun[m]) {
+            float corr = (mNew == -INFINITY) ? 1.f : __expf(mRun[m] - mNew);
+            acc[m][0] *= corr; acc[m][1] *= corr; acc[m][2] *= corr; acc[m][3] *= corr;
+            if (t == m) lMine *= corr;
+            mRun[m] = mNew;
+          }
         }
       }
+      int allFin = 1;
       #pragma unroll
-      for (int r = 0; r < 4; ++r) {
-        float4 wa = make_float4(
-            mRun[0] == -INFINITY ? 0.f : __expf(dot[0][r] - mRun[0]),
-            mRun[1] == -INFINITY ? 0.f : __expf(dot[1][r] - mRun[1]),
-            mRun[2] == -INFINITY ? 0.f : __expf(dot[2][r] - mRun[2]),
-            mRun[3] == -INFINITY ? 0.f : __expf(dot[3][r] - mRun[3]));
-        float4 wb = make_float4(
-            mRun[4] == -INFINITY ? 0.f : __expf(dot[4][r] - mRun[4]),
-            mRun[5] == -INFINITY ? 0.f : __expf(dot[5][r] - mRun[5]),
-            mRun[6] == -INFINITY ? 0.f : __expf(dot[6][r] - mRun[6]),
-            mRun[7] == -INFINITY ? 0.f : __expf(dot[7][r] - mRun[7]));
-        *reinterpret_cast<float4*>(sWhw + (t + r * 16) * 8 + 0) = wa;
-        *reinterpret_cast<float4*>(sWhw + (t + r * 16) * 8 + 4) = wb;
+      for (int m = 0; m < 8; ++m) allFin &= (mRun[m] != -INFINITY);
+      if (__all_sync(0xffffffffu, allFin)) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          float4 wa = make_float4(__expf(dot[0][r] - mRun[0]), __expf(dot[1][r] - mRun[1]),
+                                  __expf(dot[2][r] - mRun[2]), __expf(dot[3][r] - mRun[3]));
+          float4 wb = make_float4(__expf(dot[4][r] - mRun[4]), __expf(dot[5][r] - mRun[5]),
+                                  __expf(dot[6][r] - mRun[6]), __expf(dot[7][r] - mRun[7]));
+          *reinterpret_cast<float4*>(sWhw + (t + r * 16) * 8 + 0) = wa;
+          *reinterpret_cast<float4*>(sWhw + (t + r * 16) * 8 + 4) = wb;
+        }
+      } else {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          float4 wa = make_float4(
+              mRun[0] == -INFINITY ? 0.f : __expf(dot[0][r] - mRun[0]),
+              mRun[1] == -INFINITY ? 0.f : __expf(dot[1][r] - mRun[1]),
+              mRun[2] == -INFINITY ? 0.f : __expf(dot[2][r] - mRun[2]),
+              mRun[3] == -INFINITY ? 0.f : __expf(dot[3][r] - mRun[3]));
+          float4 wb = make_float4(
+              mRun[4] == -INFINITY ? 0.f : __expf(dot[4][r] - mRun[4]),
+              mRun[5] == -INFINITY ? 0.f : __expf(dot[5][r] - mRun[5]),
+              mRun[6] == -INFINITY ? 0.f : __expf(dot[6][r] - mRun[6]),
+              mRun[7] == -INFINITY ? 0.f : __expf(dot[7][r] - mRun[7]));
+          *reinterpret_cast<float4*>(sWhw + (t + r * 16) * 8 + 0) = wa;
+          *reinterpret_cast<float4*>(sWhw + (t + r * 16) * 8 + 4) = wb;
+        }
       }
     } else {
       float dot[8][4];
@@ -662,7 +994,7 @@ attnGqa4SixteenRowsK(const float* __restrict__ qkv, const float* __restrict__ K,
       }
     }
 
-    gqa16CpAsyncWait0();
+    gqaCpAsyncWait0();
     __syncthreads();
 
     if (tile + 1 < tiles) {
@@ -969,12 +1301,25 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
       rows -= skip;
     }
     if (D == 64 && c.heads == 4 * c.kvHeads) {
+#if LF_MFOLD_GQA_16R || LF_MFOLD_GQA_8R
+      const size_t rowHeads = (size_t)rows * c.kvHeads;
+      const bool aligned16 = ((qkvCols | (c.kvHeads * D)) & 3) == 0 &&
+                             (((uintptr_t)qkv | (uintptr_t)Kl | (uintptr_t)Vl | (uintptr_t)ctx) & 15) == 0;
+#endif
 #if LF_MFOLD_GQA_16R
-      if ((size_t)rows * c.kvHeads >= 1024 && fitsSmem(ATTN_GQA16_SMEM) && ((qkvCols | (c.kvHeads * D)) & 3) == 0 &&
-          (((uintptr_t)qkv | (uintptr_t)Kl | (uintptr_t)Vl | (uintptr_t)ctx) & 15) == 0) {
+      const size_t minRowHeads16 = LF_MFOLD_GQA_8R ? 6656u : 1024u;
+      if (rowHeads >= minRowHeads16 && aligned16 && fitsSmem(ATTN_GQA16_SMEM)) {
         static std::once_flag gqa16SmemOnce;
         std::call_once(gqa16SmemOnce, [] { smemAttr(attnGqa4SixteenRowsK, ATTN_GQA16_SMEM); });
-        attnGqa4SixteenRowsK<<<dim3(blocks(rows, 16), c.kvHeads), 128, ATTN_GQA16_SMEM, STREAM>>>(
+        attnGqa4SixteenRowsK<<<dim3(c.kvHeads, blocks(rows, 16)), 128, ATTN_GQA16_SMEM, STREAM>>>(
+            qkv, Kl, Vl, ctx, limit, own, rows, c.heads, qkvCols, c.kvHeads * D, scale);
+      } else
+#endif
+#if LF_MFOLD_GQA_8R
+      if (rowHeads >= 512u && aligned16 && fitsSmem(ATTN_GQA8_SMEM)) {
+        static std::once_flag gqa8SmemOnce;
+        std::call_once(gqa8SmemOnce, [] { smemAttr(attnGqa4EightRowsK, ATTN_GQA8_SMEM); });
+        attnGqa4EightRowsK<<<dim3(c.kvHeads, blocks(rows, 8)), 128, ATTN_GQA8_SMEM, STREAM>>>(
             qkv, Kl, Vl, ctx, limit, own, rows, c.heads, qkvCols, c.kvHeads * D, scale);
       } else
 #endif
