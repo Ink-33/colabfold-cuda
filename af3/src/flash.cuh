@@ -5839,6 +5839,18 @@ inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
 // FLASH_QHI), its bias planes FLASH_BIAS_ROWS rows from query FLASH_QLO; 0 - every query, the whole bias
 inline LF_TLS int FLASH_QLO = 0, FLASH_QHI = 0, FLASH_BIAS_ROWS = 0;
+#if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
+#if LF_FG2R_L2_SM86_AUTO
+inline LF_TLS bool fg2rl2Sm86Job = false;
+#endif
+// Use the same model decision for warmup, launch and overflow retry.
+inline bool fg2rl2Sm86Ok(int cc) {
+#if LF_FG2R_L2_SM86_AUTO
+  if (!fg2rl2Sm86Job) return false;
+#endif
+  return fg2rl2::ST3_SM86 && cc == 86;
+}
+#endif
 // Keep the first pass on its usual kernel. A retry must skip the regular
 // A16 fallback too, even when another shape set the overflow flag.
 inline bool fg2rl2Retry(int n) {
@@ -5847,7 +5859,7 @@ inline bool fg2rl2Retry(int n) {
   if (fl90::PV_HACC_OFF) {
     const int cc = ccOf();
     return (LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && (cc == 120 || cc == 121)) ||
-           (LF_FG2R_L2_SM80 && cc == 80) || (fg2rl2::ST3_SM86 && cc == 86);
+           (LF_FG2R_L2_SM80 && cc == 80) || fg2rl2Sm86Ok(cc);
   }
 #else
   (void)n;
@@ -5885,7 +5897,7 @@ inline bool fg2rl2RR4Ready() {
 #endif
 inline void fg2rl2Warm() {
   const int cc = ccOf();
-  const bool sm86Ok = (fg2rl2::ST3_SM86 && cc == 86);
+  const bool sm86Ok = fg2rl2Sm86Ok(cc);
   if (!((LF_FG2R_L2_SM89 && cc == 89) || (LF_FG2R_L2_SM12 && cc == 120) || (LF_FG2R_L2_SM80 && cc == 80) || sm86Ok)) return;
   if (!capturingNow() && (flash2RA16() || (sm86Ok && LF_FA2_A16)) && fitsSmem(fg2rl2::SMEM) && fg2rl2Ready(cc)) {
     (void)fl90::pvOvfDev();
@@ -5902,7 +5914,7 @@ bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride, OT* ou
   else {
     const int cc = ccOf();
     const bool sm80Ok = (LF_FG2R_L2_SM80 && cc == 80);
-    const bool sm86Ok = (fg2rl2::ST3_SM86 && cc == 86);
+    const bool sm86Ok = fg2rl2Sm86Ok(cc);
 #if LF_CHERNOFF32_SEER && defined(LF_AF3_MAIN_TU)
     const bool ch32Ok = chernoff32_seer::canLaunch(n, heads, rows) && chernoff32_seer::supportedCc(cc) &&
                         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED &&
@@ -6136,7 +6148,7 @@ LF_ONCE_T void flashGridHalfRun(const half* qkvg, const half* bias, int stride, 
     // (AF3's family: the f16-accumulator form where an SM holds four of its blocks, or natively on sm_120/sm_121 - flashGrid2RDirect's note)
     if constexpr (!LF_ACC16) {
 #if LF_FG2R_L2_SM86 && defined(LF_AF3_MAIN_TU)
-      if (LF_FA2_A16 && ccOf() == 86 && !fg2rl2Retry(n)) {
+      if (LF_FA2_A16 && fg2rl2Sm86Ok(ccOf()) && !fg2rl2Retry(n)) {
         const size_t W = (size_t)heads * D;
         if (flashGrid2RL2Sm12Try<half, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                               (size_t)n * 4 * W, 4 * W, (size_t)n * W, W, n >= 3500 ? 4 : FA2_SW_SMALL))
@@ -7225,7 +7237,7 @@ bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, const flo
     // (the accumulator's rounding grows with the keys). Its order stays the default: the heads back to back (sw < 0) loses at 2,048
     if constexpr (!LF_ACC16) {
 #if LF_FG2R_L2_SM86 && defined(LF_AF3_MAIN_TU)
-      if (LF_FA2_A16 && ccOf() == 86 && !fg2rl2Retry(n) &&
+      if (LF_FA2_A16 && fg2rl2Sm86Ok(ccOf()) && !fg2rl2Retry(n) &&
           flashGrid2RL2Sm12Try<OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
                                           rs, ps, ors, ops, n >= 3500 ? 4 : FA2_SW_SMALL))
         return true;

@@ -1255,6 +1255,13 @@ static int foldMain(int argc, char** argv) {
     if (LF_FA2_A16) { fg2r86::warm(); if (fg2r86::ready(false)) (void)fl90::pvOvfDev(); }
 #endif
 #if (LF_FG2R_L2_SM12 || LF_FG2R_L2_SM89 || LF_FG2R_L2_SM80 || LF_FG2R_L2_SM86) && defined(LF_AF3_MAIN_TU)
+#if LF_FG2R_L2_SM86_AUTO
+    // Refresh even on the next unselected request in a server.
+    const int sm86GridBit = m == "openbind0" ? 1 : m == "mol1" ? 2 : 0;
+    fg2rl2Sm86Job = (LF_FG2R_L2_SM86_MODELS & sm86GridBit) && launchWorld == 1 &&
+                    fast && proc().approx == 2 && !sparseAllowed() && !proc().f32 &&
+                    proc().fp8Asked && !proc().noFp8 && ccOf() == 86 && gemm16Sms() == 84 && jobUses8Bit();
+#endif
     if (!LF_ACC16 && !proc().f32) fg2rl2Warm();
 #endif
 #if LF_F8L128_SM12 && LF_F8L128_RR4_SM12 && defined(LF_AF3_MAIN_TU)

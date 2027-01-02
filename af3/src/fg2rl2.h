@@ -53,8 +53,19 @@
 #error "LF_FG2R_L2_SM80_MIN_N must be >= 0"
 #endif
 // Opt-in Ampere sm_86 3-stage 48 KB L2-tiled D=32 grid attention (0=off default, 1=sm_86).
+// Dense level 2, 84-SM Ampere, eight bits. Bit 0: OpenBind-0. Bit 1: Mol-1.
+// Explicit LF_FG2R_L2_SM86=0 or 1 keeps the previous manual behavior.
+#ifndef LF_FG2R_L2_SM86_MODELS
+#define LF_FG2R_L2_SM86_MODELS 0
+#endif
+#if LF_FG2R_L2_SM86_MODELS < 0 || LF_FG2R_L2_SM86_MODELS > 3
+#error "LF_FG2R_L2_SM86_MODELS must be 0..3"
+#endif
 #ifndef LF_FG2R_L2_SM86
-#define LF_FG2R_L2_SM86 0
+#define LF_FG2R_L2_SM86 (LF_FG2R_L2_SM86_MODELS != 0)
+#define LF_FG2R_L2_SM86_AUTO LF_FG2R_L2_SM86
+#else
+#define LF_FG2R_L2_SM86_AUTO 0
 #endif
 #if LF_FG2R_L2_SM86 != 0 && LF_FG2R_L2_SM86 != 1
 #error "LF_FG2R_L2_SM86 must be 0 or 1"
