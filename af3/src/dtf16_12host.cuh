@@ -179,6 +179,7 @@ inline const half* packedUp(const half* wPtr, int K, int I, bool up3) {
 // Fused exact FP16-F32 TMA SwiGLU up-projection (2-way and Boltz-2 3-way).
 inline bool runUpSwiglu(const half* X, const std::string& wName, half* Y, size_t rows, int K, int I, bool up3) {
   if (!upRuntimeOn()) return false;
+  if (LF_DT_F16_UP_SM12_AUTO && (!up3 || rows < 1000 || ccOf() != 120 || tri90::smCount() != 188)) return false;
   const int mult = up3 ? 3 : 2;
   if (!active() || rows < 256 || K <= 0 || K > INT_MAX / 2 || (K & 31) != 0 ||
       (up3 ? (I < 32 || I > INT_MAX / 3 || (I & 31) != 0) : (I < 64 || I > INT_MAX / 2 || (I & 63) != 0)) ||
