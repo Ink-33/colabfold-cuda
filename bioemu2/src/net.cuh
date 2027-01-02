@@ -2561,14 +2561,17 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
       const size_t r = (size_t)sc * (size_t)alCount;
       if (useFused) {
 #if LF_BE2_S2Q_SM80
-        const bool useV5_32 = LF_BE2_S2Q_BM32 && w12Atom80 && s2q80R.v5_32 && al0 == 0 && alCount == N &&
-                              sc >= 4 && N > 1024 && ((size_t)N + 31) / 32 <= 65535;
         const bool useV5 = w12Atom80 && s2q80R.v5 && al0 == 0 && alCount == N && sc >= 4 && N > 1024 &&
                            ((size_t)N + 63) / 64 <= 65535;
+#if LF_BE2_S2Q_BM32
+        const bool useV5_32 = w12Atom80 && s2q80R.v5_32 && al0 == 0 && alCount == N &&
+                              sc >= 4 && N > 1024 && ((size_t)N + 31) / 32 <= 65535;
         if (useV5_32) {
           be2_s2q80::launchV5BM32(sqhAtom + r0 * 128, w12Atom80, h12U, h12Vb, atomScale + r0,
                                   atomTok, atomPad, g, sc, N, T, I, STREAM);
-        } else if (useV5) {
+        } else
+#endif
+        if (useV5) {
           be2_s2q80::launchV5(sqhAtom + r0 * 128, w12Atom80, h12U, h12Vb, atomScale + r0,
                               atomTok, atomPad, g, sc, N, T, I, STREAM);
         } else if (w12Atom80 && s2q80R.v1 && (r + 127) / 128 <= 65535) {

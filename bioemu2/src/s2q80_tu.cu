@@ -20,9 +20,11 @@ constexpr size_t SMEM_V1 = (((size_t)2 * 128 * 64 * sizeof(half) +
 constexpr size_t SMEM_V5 = (((size_t)128 * 128 * sizeof(half) +
                              (size_t)2 * 64 * 64 * sizeof(half) +
                              (size_t)64 * 8 + 127u) / 128u) * 128u;    // 49,664 B
+#if LF_BE2_S2Q_BM32
 constexpr size_t SMEM_V5_BM32 = (((size_t)128 * 128 * sizeof(half) +
                                   (size_t)2 * 32 * 64 * sizeof(half) +
                                   (size_t)32 * 8 + 127u) / 128u) * 128u;  // 41,216 B
+#endif
 
 #if LF_BE2_S2Q_SM80_DEV
 
@@ -466,6 +468,7 @@ s2qPersistV5K(const half* __restrict__ xa, const half* __restrict__ w12Atom,
 #endif
 }
 
+#if LF_BE2_S2Q_BM32
 // V5-BM32: Persistent-weight sample-looping CTA (BM=32, 128 thr, 4 warps, SMEM=41,216 B, stock W3).
 __global__ void __launch_bounds__(128, 2)
 s2qPersistV5BM32K(const half* __restrict__ xa, const half* __restrict__ w12Atom,
@@ -662,6 +665,7 @@ s2qPersistV5BM32K(const half* __restrict__ xa, const half* __restrict__ w12Atom,
   (void)atomTok; (void)atomPad; (void)g; (void)S; (void)N; (void)T; (void)I;
 #endif
 }
+#endif
 
 Ready ready() {
   Ready out{};
@@ -720,6 +724,7 @@ Ready ready() {
     (void)cudaGetLastError();
   }
 
+#if LF_BE2_S2Q_BM32
   cudaFuncAttributes a5_32{};
   if ((size_t)maxOptin >= SMEM_V5_BM32 &&
       cudaFuncGetAttributes(&a5_32, s2qPersistV5BM32K) == cudaSuccess &&
@@ -729,6 +734,7 @@ Ready ready() {
   } else {
     (void)cudaGetLastError();
   }
+#endif
 
   return out;
 }
@@ -757,12 +763,14 @@ void launchV5(const half* xa, const half* w12Atom, const half* h12U, const half*
       xa, w12Atom, h12U, h12Vb, atomScale, atomTok, atomPad, g, S, N, T, I);
 }
 
+#if LF_BE2_S2Q_BM32
 void launchV5BM32(const half* xa, const half* w12Atom, const half* h12U, const half* h12Vb,
                   const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
                   int S, int N, int T, int I, cudaStream_t stream) {
   s2qPersistV5BM32K<<<dim3((unsigned)(2 * I / 128), (unsigned)((N + 31) / 32)), 128, SMEM_V5_BM32, stream>>>(
       xa, w12Atom, h12U, h12Vb, atomScale, atomTok, atomPad, g, S, N, T, I);
 }
+#endif
 
 }  // namespace be2_s2q80
 #endif

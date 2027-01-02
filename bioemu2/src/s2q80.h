@@ -47,9 +47,11 @@ void launchV1(const half* xa, const half* w12Atom, const half* h12U, const half*
 void launchV5(const half* xa, const half* w12Atom, const half* h12U, const half* h12Vb,
               const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
               int S, int N, int T, int I, cudaStream_t stream);
+#if LF_BE2_S2Q_BM32
 void launchV5BM32(const half* xa, const half* w12Atom, const half* h12U, const half* h12Vb,
                   const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
                   int S, int N, int T, int I, cudaStream_t stream);
+#endif
 
 }  // namespace be2_s2q80
 #endif
