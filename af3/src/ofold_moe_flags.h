@@ -6,6 +6,10 @@
 #ifndef LF_OFOLD_MOE120_MX8
 #define LF_OFOLD_MOE120_MX8 0
 #endif
+// Where the denoiser may use those experts: 1 at high noise (sigma 16 and above), 0 nowhere, so the trunk alone has them.
+#ifndef LF_OFOLD_MOE120_DIFF
+#define LF_OFOLD_MOE120_DIFF 1
+#endif
 // 0 off, 1 all eligible devices, 2 Ampere only. Shared so Flash80 TU matches ofold.cuh:1264.
 #ifndef LF_OFOLD_MOE80_W6
 #define LF_OFOLD_MOE80_W6 2

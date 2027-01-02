@@ -1611,7 +1611,7 @@ inline void denoiseCore(const Ctx& c, DenoiseCtx& d, const float* xIn, bool high
   dmx8::SkipGuard dmxSkip(LF_OFOLD_DENSE_MX8_DIFF_MODE == 0 || (LF_OFOLD_DENSE_MX8_DIFF_MODE == 1 && !highNoise));
 #endif
 #if LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-  moe120::SkipGuard moeSkip(!highNoise);
+  moe120::SkipGuard moeSkip(!LF_OFOLD_MOE120_DIFF || !highNoise);
 #endif
   const L p{"coordinate_denoiser/"};
   const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
@@ -1821,7 +1821,7 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
   dmx8::SkipGuard dmxSkip(LF_OFOLD_DENSE_MX8_DIFF_MODE == 0 || (LF_OFOLD_DENSE_MX8_DIFF_MODE == 1 && !highNoise));
 #endif
 #if LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-  moe120::SkipGuard moeSkip(!(sigma >= 16.f));
+  moe120::SkipGuard moeSkip(!LF_OFOLD_MOE120_DIFF || !(sigma >= 16.f));
 #endif
   const L p{"coordinate_denoiser/"};
   const size_t R = (size_t)NS * c.AP, RT = (size_t)NS * c.T;
