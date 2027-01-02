@@ -1116,6 +1116,37 @@ void runBenchmarks(const std::string& tmpDir) {
   }
 }
 
+// 2897 is the first size with two PAE row partitions on a host with
+// four or more hardware threads. Cover the merge without two full scenarios.
+void testPaeMinPartitions() {
+  constexpr int T = 2897, mid = T / 2;
+  std::vector<int> chain(T, 1);
+  std::vector<char> frame(T, 0);
+  std::vector<float> pae((size_t)T * T, 9.0f);
+  for (int i = 0; i < 32; ++i) {
+    chain[i] = 0;
+    chain[mid + i] = 0;
+  }
+  frame[0] = frame[32] = frame[mid] = frame[mid + 32] = 1;
+  // Rows in the second partition improve (0,1), leave (1,0) alone
+  // and tie the diagonal entries with the opposite sign of zero.
+  pae[0] = -0.0f;
+  pae[32] = 7.0f;
+  pae[(size_t)32 * T] = 4.0f;
+  pae[(size_t)32 * T + 32] = 0.0f;
+  pae[(size_t)mid * T] = 0.0f;
+  pae[(size_t)mid * T + T - 1] = 3.0f;
+  pae[(size_t)(mid + 32) * T] = NAN;
+  pae[(size_t)(mid + 32) * T + T - 1] = -0.0f;
+  pae[(size_t)(T - 1) * T] = -1.0f;  // no frame on the final row
+  const double want[] = {-0.0, 3.0, 4.0, 0.0};
+  using Level = ofo::host::SimdLevel;
+  for (const auto lvl : {Level::Scalar, Level::Avx2, Level::Avx512F}) {
+    const auto got = ofo::host::computePaeMin(pae.data(), chain.data(), frame.data(), T, 2, nullptr, lvl);
+    assertBitIdenticalVec("paeMin_partition_boundary", got.data(), want, 4);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1135,6 +1166,7 @@ int main(int argc, char** argv) {
   const std::string tmpDir(dirPtr);
 
   testTargetedEdgeCases(tmpDir);
+  testPaeMinPartitions();
 
   static constexpr int kSizes[] = {0, 1, 7, 15, 16, 17, 63, 256, 1024, 2048};
   for (int T : kSizes) {
