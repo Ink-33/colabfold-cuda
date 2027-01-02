@@ -65,6 +65,7 @@ struct cudaFuncAttributes {
   int numRegs = 0;
   int ptxVersion = 0;
   int binaryVersion = 0;
+  int maxThreadsPerBlock = 1024;
   size_t sharedSizeBytes = 0;
   int maxDynamicSharedSizeBytes = 0;
 };
@@ -121,6 +122,7 @@ inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, K) {
   attr->numRegs = 64;
   attr->ptxVersion = be2_attn80_test::gPtxVersion;
   attr->binaryVersion = be2_attn80_test::gBinaryVersion;
+  attr->maxThreadsPerBlock = 1024;
   attr->sharedSizeBytes = 0;
   attr->maxDynamicSharedSizeBytes = 49152;
   return cudaSuccess;
@@ -319,7 +321,12 @@ int main() {
   CHECK(!be2_attn80::launchWindow(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, 0, 80, nullptr));
   CHECK(!be2_attn80::launchWindow(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, -4, 80, nullptr));
   CHECK(!be2_attn80::launchWindow(nullptr, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, 1, 80, nullptr));
+#if !LF_BE2_ATTN_MMA89
   CHECK(!be2_attn80::launchWindow(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, 1, 89, nullptr));
+  CHECK(!be2_attn80::launchWindow(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, 1, 120, nullptr));
+  CHECK(!be2_attn80::launchToken48(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 64, 16, 1, 89, nullptr));
+  CHECK(!be2_attn80::launchToken48(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 64, 16, 1, 120, nullptr));
+#endif
   CHECK(!be2_attn80::launchToken48(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 0, 16, 1, 80, nullptr));
   CHECK(!be2_attn80::launchToken48(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, -1, 16, 1, 80, nullptr));
   CHECK(!be2_attn80::launchToken48(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 64, 0, 1, 80, nullptr));
@@ -329,6 +336,54 @@ int main() {
   CHECK(!be2_attn80::launchToken48(nullptr, qBiasBuf, biasBuf, maskBuf, outBuf, 64, 16, 1, 80, nullptr));
   CHECK(!be2_attn80::launchToken48(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 64, 16, 1, 75, nullptr));
   CHECK(be2_attn80_test::gLaunches.empty());
+
+#if LF_BE2_ATTN_MMA89
+  // -------------------------------------------------------------------------
+  // 5. LF_BE2_ATTN_MMA89=1: Ada (sm_89) & Blackwell (sm_120) CUDA 13 probe checks
+  // -------------------------------------------------------------------------
+  struct ArchProbe { int dev; int cc; int binVer; int ptxVer; bool expectOk; };
+  const ArchProbe archCases[] = {
+      {3, 89,  89,  89,  true},
+      {4, 89,  89,  90,  true},   // CUDA 13 reports ptxVersion=90 with binaryVersion=89
+      {5, 89,  80,  80,  false},
+      {6, 89,  89,  80,  false},
+      {7, 120, 120, 120, true},
+      {8, 120, 120, 130, true},
+      {9, 120, 80,  80,  false},  // reject JIT fallback from sm_80
+  };
+  for (const auto& ac : archCases) {
+    be2_attn80_test::gDev = ac.dev;
+    be2_attn80_test::gOptinSmem[ac.dev] = 101376;
+    be2_attn80_test::gBinaryVersion = ac.binVer;
+    be2_attn80_test::gPtxVersion = ac.ptxVer;
+    resetLaunches();
+    CHECK(be2_attn80::launchWindow(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, 1, ac.cc, nullptr) == ac.expectOk);
+    CHECK(be2_attn80_test::gLaunches.size() == (ac.expectOk ? 1u : 0u));
+    resetLaunches();
+    CHECK(be2_attn80::launchToken48(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 64, 16, 1, ac.cc, nullptr) == ac.expectOk);
+    CHECK(be2_attn80_test::gLaunches.size() == (ac.expectOk ? 1u : 0u));
+  }
+  // Verify sm_89 defaults to RR=2 (2 CTAs/SM) even at S=16 while sm_120 keeps RR=4.
+  be2_attn80_test::gDev = 3;
+  be2_attn80_test::gOptinSmem[3] = 101376;
+  be2_attn80_test::gBinaryVersion = 89;
+  be2_attn80_test::gPtxVersion = 89;
+  resetLaunches();
+  CHECK(be2_attn80::launchWindow(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, 16, 89, nullptr));
+  CHECK(be2_attn80_test::gLaunches.size() == 1u &&
+        be2_attn80_test::gLaunches[0].kernel == "windowAttentionSm80K<2, 3>" &&
+        be2_attn80_test::gLaunches[0].grid.z == 8u);
+  be2_attn80_test::gDev = 7;
+  be2_attn80_test::gBinaryVersion = 120;
+  be2_attn80_test::gPtxVersion = 120;
+  resetLaunches();
+  CHECK(be2_attn80::launchWindow(qkvgBuf, qBiasBuf, biasBuf, maskBuf, outBuf, 32, 4, 16, 120, nullptr));
+  CHECK(be2_attn80_test::gLaunches.size() == 1u &&
+        be2_attn80_test::gLaunches[0].kernel == "windowAttentionSm80K<4, 2>" &&
+        be2_attn80_test::gLaunches[0].grid.z == 4u);
+  be2_attn80_test::gBinaryVersion = 80;
+  be2_attn80_test::gPtxVersion = 80;
+#endif
 
   if (gFail != 0) {
     std::fprintf(stderr, "attn80_grid_bounds: %d failure(s)\n", gFail);
@@ -412,6 +467,12 @@ class TestAttn80GridBounds(unittest.TestCase):
     def test_cpp20_wrapv(self):
         self._compile_and_run([
             "-std=c++20", "-O2", "-fwrapv", "-Wall", "-Wextra", "-Werror",
+        ])
+
+    def test_cpp20_mma89_enabled(self):
+        self._compile_and_run([
+            "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-DLF_BE2_ATTN_MMA89=1",
         ])
 
 

@@ -11,6 +11,15 @@
 #include "../../af3/src/glu80.cuh"     // (upPlainW: transitionHalf on an Ampere card)
 #include "s2q70.h"
 #include "s2q80.h"
+#if LF_BE2_S2Q_SM89 != 0 && LF_BE2_S2Q_SM89 != 1
+#error "LF_BE2_S2Q_SM89 must be 0 or 1"
+#endif
+#if LF_BE2_S2Q_BM32 != 0 && LF_BE2_S2Q_BM32 != 1
+#error "LF_BE2_S2Q_BM32 must be 0 or 1"
+#endif
+#if LF_BE2_S2Q_SM89 && !LF_BE2_S2Q_SM80
+#error "LF_BE2_S2Q_SM89=1 requires LF_BE2_S2Q_SM80=1"
+#endif
 #include "s2q90.h"
 
 namespace be2 {
@@ -1401,7 +1410,15 @@ __global__ void be2PlainPackK(const float* __restrict__ w1, const float* __restr
 #else
 ;
 #endif
-inline std::map<const float*, half*>& be2PlainWeights() { static std::map<const float*, half*> m; return m; }
+inline std::map<const float*, half*>& be2PlainWeights() {
+  static LF_TLS std::map<const float*, half*> m;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    hooked = true;
+    FORGET_HOOKS.push_back([] { be2PlainWeights().clear(); });
+  }
+  return m;
+}
 inline const half* be2PlainWeight(const float* w1, const float* w2, int C, int I) {
   auto& m = be2PlainWeights();
   auto it = m.find(w1);
@@ -1970,7 +1987,8 @@ inline bool prepareS2Q80Slab(const std::string& p, int layers, int I) {
   if (cache.declined) return false;
   if (layers <= 0 || I <= 0 || (I & 7) != 0 || (2 * I) % 128 != 0 || (2 * I) / 128 > 65535) return false;
   const int cc = ccOf();
-  if (cc < 80 || cc >= 89) { cache.decline(); return false; }
+  const bool ccOk = (cc >= 80 && cc < 89) || (LF_BE2_S2Q_SM89 && (cc == 89 || cc == 120));
+  if (!ccOk) { cache.decline(); return false; }
 
   struct LayerSpec { const float* w1; const float* w2; const half** slot; };
   std::vector<LayerSpec> uniq;
@@ -1991,7 +2009,7 @@ inline bool prepareS2Q80Slab(const std::string& p, int layers, int I) {
   if (uniq.empty()) return true;
 
   // Reuse the current slab when every requested pair is present.
-  if (cache.slab != nullptr && (cache.readyState.v1 || cache.readyState.v5)) {
+  if (cache.slab != nullptr && (cache.readyState.v1 || cache.readyState.v5 || cache.readyState.v5_32)) {
     bool allPresent = true;
     for (const auto& kv : entries) {
       if (!cache.entries.count(kv.first)) { allPresent = false; break; }
@@ -2000,7 +2018,7 @@ inline bool prepareS2Q80Slab(const std::string& p, int layers, int I) {
   }
 
   const be2_s2q80::Ready r = be2_s2q80::ready();
-  if (!r.v1 && !r.v5) { cache.decline(); return false; }
+  if (!r.v1 && !r.v5 && !r.v5_32) { cache.decline(); return false; }
 
   // Evict any prior slab BEFORE allocating replacement (peak-VRAM bound).
   cache.evict();
@@ -2543,9 +2561,14 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
       const size_t r = (size_t)sc * (size_t)alCount;
       if (useFused) {
 #if LF_BE2_S2Q_SM80
+        const bool useV5_32 = LF_BE2_S2Q_BM32 && w12Atom80 && s2q80R.v5_32 && al0 == 0 && alCount == N &&
+                              sc >= 4 && N > 1024 && ((size_t)N + 31) / 32 <= 65535;
         const bool useV5 = w12Atom80 && s2q80R.v5 && al0 == 0 && alCount == N && sc >= 4 && N > 1024 &&
                            ((size_t)N + 63) / 64 <= 65535;
-        if (useV5) {
+        if (useV5_32) {
+          be2_s2q80::launchV5BM32(sqhAtom + r0 * 128, w12Atom80, h12U, h12Vb, atomScale + r0,
+                                  atomTok, atomPad, g, sc, N, T, I, STREAM);
+        } else if (useV5) {
           be2_s2q80::launchV5(sqhAtom + r0 * 128, w12Atom80, h12U, h12Vb, atomScale + r0,
                               atomTok, atomPad, g, sc, N, T, I, STREAM);
         } else if (w12Atom80 && s2q80R.v1 && (r + 127) / 128 <= 65535) {

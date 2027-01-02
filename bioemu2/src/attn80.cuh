@@ -16,11 +16,35 @@
 #error "LF_BE2_ATTN_SM80 must be 0, 1 or 2"
 #endif
 
+// Opt-in switch to enable the sm_80 exact 16-bit denoiser attention kernels on Ada (sm_89) and Blackwell (sm_120).
+#ifndef LF_BE2_ATTN_MMA89
+#define LF_BE2_ATTN_MMA89 0
+#endif
+#if LF_BE2_ATTN_MMA89 != 0 && LF_BE2_ATTN_MMA89 != 1
+#error "LF_BE2_ATTN_MMA89 must be 0 or 1"
+#endif
+
+// Optional forced RR selectors for microbenchmarking (0 = automatic heuristic).
+#ifndef LF_BE2_ATTN_FORCE_TOK_RR
+#define LF_BE2_ATTN_FORCE_TOK_RR 0
+#endif
+#if LF_BE2_ATTN_FORCE_TOK_RR != 0 && LF_BE2_ATTN_FORCE_TOK_RR != 1 && LF_BE2_ATTN_FORCE_TOK_RR != 2
+#error "LF_BE2_ATTN_FORCE_TOK_RR must be 0, 1 or 2"
+#endif
+
+#ifndef LF_BE2_ATTN_FORCE_WIN_RR
+#define LF_BE2_ATTN_FORCE_WIN_RR 0
+#endif
+#if LF_BE2_ATTN_FORCE_WIN_RR != 0 && LF_BE2_ATTN_FORCE_WIN_RR != 1 && LF_BE2_ATTN_FORCE_WIN_RR != 2 && LF_BE2_ATTN_FORCE_WIN_RR != 4
+#error "LF_BE2_ATTN_FORCE_WIN_RR must be 0, 1, 2 or 4"
+#endif
+
 #if LF_BE2_ATTN_SM80
 namespace be2_attn80 {
 
 inline constexpr bool acceptsDevice(int cc) {
-  return cc == 80 || cc == 86 || (LF_BE2_ATTN_SM80 == 1 && cc > 80 && cc < 89);
+  return cc == 80 || cc == 86 || (LF_BE2_ATTN_SM80 == 1 && cc > 80 && cc < 89) ||
+         (LF_BE2_ATTN_MMA89 && (cc == 89 || cc == 120));
 }
 
 bool launchWindow(const half* qkvg, const float* qBias, const float* bias, const int* pad,

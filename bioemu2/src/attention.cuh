@@ -8,6 +8,18 @@
 #if defined(LF_BE2_FUSED_OUT_SM90) && LF_BE2_FUSED_OUT_SM90
 #include "be2fusedout90.h"
 #endif
+#if defined(LF_BE2_FUSED_OUT_SM89) && LF_BE2_FUSED_OUT_SM89 != 0 && LF_BE2_FUSED_OUT_SM89 != 1
+#error "LF_BE2_FUSED_OUT_SM89 must be 0 or 1"
+#endif
+#if defined(LF_BE2_FUSED_OUT_SM89_LDGB) && LF_BE2_FUSED_OUT_SM89_LDGB != 0 && LF_BE2_FUSED_OUT_SM89_LDGB != 1
+#error "LF_BE2_FUSED_OUT_SM89_LDGB must be 0 or 1"
+#endif
+#if defined(LF_BE2_FUSED_OUT_SM89_LDGB) && LF_BE2_FUSED_OUT_SM89_LDGB && (!defined(LF_BE2_FUSED_OUT_SM89) || !LF_BE2_FUSED_OUT_SM89)
+#error "LF_BE2_FUSED_OUT_SM89_LDGB=1 requires LF_BE2_FUSED_OUT_SM89=1"
+#endif
+#if defined(LF_BE2_FUSED_OUT_SM89) && LF_BE2_FUSED_OUT_SM89
+#include "be2fusedout89.h"
+#endif
 #include "tokattn90.h"
 
 namespace be2 {
@@ -1249,6 +1261,26 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
       const half* w3 = halfMirror<half>(lw(L, "transition/fc3/weight"), (size_t)Co * I);
       if (be2_fused_out90::launchPostMega(hh, wO, x, cond, map, w12, w3, tOut,
                                           (size_t)R, D, I, Co, fo90StepIdx, L.l, condStride,
+                                          capturingNow(), STREAM)) {
+        return;
+      }
+    }
+  }
+#endif
+#if defined(LF_BE2_FUSED_OUT_SM89) && LF_BE2_FUSED_OUT_SM89
+  if (L.windowed && D == be2_fused_out89::D_ATOM && R > 0 && be2_fused_out89::eligibleDeviceCC(ccOf())) {
+    const std::string tp = L.p + "transition/";
+    const int I = L.l < 0 ? dimP(tp + "fc1/weight", 0) : dimP(tp + "fc1/weight", 1);
+    const int Co = L.l < 0 ? dimP(tp + "fc3/weight", 0) : dimP(tp + "fc3/weight", 1);
+    if (be2_fused_out89::canDispatchPost((size_t)R, D, I, Co) && be2_fused_out89::ready(capturingNow())) {
+      static_assert(offsetof(StepParamsDev, stepBatch) == offsetof(StepParamsDev, stepIdx) + sizeof(int),
+                    "StepParamsDev stepIdx/stepBatch must remain adjacent ints");
+      const int* fo89StepIdx = stepP ? &stepP->stepIdx : nullptr;
+      const half* wO = halfMirror<half>(lw(L, a + "proj_o/weight"), (size_t)D * D);
+      const half* w12 = interleavedSwigluMirror(lw(L, "transition/fc1/weight"), lw(L, "transition/fc2/weight"), I, D);
+      const half* w3 = halfMirror<half>(lw(L, "transition/fc3/weight"), (size_t)Co * I);
+      if (be2_fused_out89::launchPostMega(hh, wO, x, cond, map, w12, w3, tOut,
+                                          (size_t)R, D, I, Co, fo89StepIdx, L.l, condStride,
                                           capturingNow(), STREAM)) {
         return;
       }

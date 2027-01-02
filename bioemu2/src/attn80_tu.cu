@@ -11,7 +11,7 @@
 
 namespace be2_attn80 {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || (LF_BE2_ATTN_SM80 == 1 && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || (LF_BE2_ATTN_SM80 == 1 && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890) || (LF_BE2_ATTN_MMA89 && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)))
 #define LF_BE2_ATTN_SM80_DEV 1
 #else
 #define LF_BE2_ATTN_SM80_DEV 0
@@ -543,16 +543,20 @@ struct StreamCaptureRelaxed {
 };
 
 template <class K>
-bool probeKernel(K fn, size_t smem, int cc, int optinSmem) {
+bool probeKernel(K fn, size_t smem, int threads, int cc, int optinSmem) {
   if (optinSmem < 0 || (size_t)optinSmem < smem) return false;
   cudaFuncAttributes a{};
   if (cudaFuncGetAttributes(&a, fn) != cudaSuccess) {
     (void)cudaGetLastError();
     return false;
   }
-  // Reject non-Ampere stubs (ptxVersion outside [80, 89) or stub numRegs <= 4) and incompatible binaries.
-  if (a.numRegs <= 4 || a.ptxVersion < 80 || a.ptxVersion >= 89 ||
-      a.binaryVersion < 80 || a.binaryVersion > cc) {
+  // Reject stubs (numRegs <= 4) and incompatible binaries; allow CUDA 13 ptxVersion >= 89 on sm_89 and >= 120 on sm_120.
+  const bool archOk = (cc == 89)
+      ? (LF_BE2_ATTN_MMA89 && a.binaryVersion == 89 && a.ptxVersion >= 89)
+      : (cc == 120)
+          ? (LF_BE2_ATTN_MMA89 && a.ptxVersion >= 120)
+          : (a.ptxVersion >= 80 && a.ptxVersion < 89 && a.binaryVersion >= 80 && a.binaryVersion <= cc);
+  if (a.numRegs <= 4 || a.maxThreadsPerBlock < threads || !archOk) {
     return false;
   }
   if ((size_t)optinSmem < smem + a.sharedSizeBytes) return false;
@@ -592,11 +596,11 @@ uint8_t readyMaskForDevice(int cc) {
     (void)cudaGetLastError();
     optinSmem = 0;
   }
-  if (probeKernel(tokenAttention48Sm80K<1, 4>, tokSmemBytes<1>(), cc, optinSmem)) bits |= BIT_TOK_RR1;
-  if (probeKernel(tokenAttention48Sm80K<2, 2>, tokSmemBytes<2>(), cc, optinSmem)) bits |= BIT_TOK_RR2;
-  if (probeKernel(windowAttentionSm80K<1, 5>,  winSmemBytes<1>(), cc, optinSmem)) bits |= BIT_WIN_RR1;
-  if (probeKernel(windowAttentionSm80K<2, 3>,  winSmemBytes<2>(), cc, optinSmem)) bits |= BIT_WIN_RR2;
-  if (probeKernel(windowAttentionSm80K<4, 2>,  winSmemBytes<4>(), cc, optinSmem)) bits |= BIT_WIN_RR4;
+  if (probeKernel(tokenAttention48Sm80K<1, 4>, tokSmemBytes<1>(), 128, cc, optinSmem)) bits |= BIT_TOK_RR1;
+  if (probeKernel(tokenAttention48Sm80K<2, 2>, tokSmemBytes<2>(), 256, cc, optinSmem)) bits |= BIT_TOK_RR2;
+  if (probeKernel(windowAttentionSm80K<1, 5>,  winSmemBytes<1>(),  64, cc, optinSmem)) bits |= BIT_WIN_RR1;
+  if (probeKernel(windowAttentionSm80K<2, 3>,  winSmemBytes<2>(), 128, cc, optinSmem)) bits |= BIT_WIN_RR2;
+  if (probeKernel(windowAttentionSm80K<4, 2>,  winSmemBytes<4>(), 256, cc, optinSmem)) bits |= BIT_WIN_RR4;
 
   cache[dev].store(bits, std::memory_order_release);
   return bits;
@@ -618,17 +622,21 @@ bool launchWindow(const half* qkvg, const float* qBias, const float* bias, const
   const unsigned gz2 = (unsigned)(S - 1) / 2u + 1u;
   const unsigned gz1 = (unsigned)S;
 
-  // Prefer RR=4 when S >= 4 and (S % 4 == 0 || S >= 8), RR=2 when S >= 2, RR=1 otherwise.
-  if (S >= 4 && (S % 4 == 0 || S >= 8) && (mask & BIT_WIN_RR4) && gz4 <= 65535u) {
+  // Prefer RR=4 when S >= 4 and (S % 4 == 0 || S >= 8) (except sm_89 where RR=2 keeps 2 CTAs/SM),
+  // RR=2 when S >= 2, RR=1 otherwise.
+  const int winRr = LF_BE2_ATTN_FORCE_WIN_RR;
+  if ((winRr == 4 || (winRr == 0 && cc != 89 && S >= 4 && (S % 4 == 0 || S >= 8))) && (mask & BIT_WIN_RR4) && gz4 <= 65535u) {
     windowAttentionSm80K<4, 2><<<dim3(nw, (unsigned)H, gz4),
                                  256, winSmemBytes<4>(), stream>>>(qkvg, qBias, bias, pad, out, N, H, S);
     return true;
   }
-  if (S >= 2 && (mask & BIT_WIN_RR2) && gz2 <= 65535u) {
+  if (winRr == 4) return false;
+  if ((winRr == 2 || (winRr == 0 && S >= 2)) && (mask & BIT_WIN_RR2) && gz2 <= 65535u) {
     windowAttentionSm80K<2, 3><<<dim3(nw, (unsigned)H, gz2),
                                  128, winSmemBytes<2>(), stream>>>(qkvg, qBias, bias, pad, out, N, H, S);
     return true;
   }
+  if (winRr == 2) return false;
   if ((mask & BIT_WIN_RR1) && gz1 <= 65535u) {
     windowAttentionSm80K<1, 5><<<dim3(nw, (unsigned)H, gz1),
                                  64, winSmemBytes<1>(), stream>>>(qkvg, qBias, bias, pad, out, N, H, S);
@@ -652,11 +660,13 @@ bool launchToken48(const half* qkvg, const float* qBias, const float* bias, cons
   const unsigned gz1 = (unsigned)S;
 
   // Prefer RR=2 when S >= 2 && T > 96, RR=1 when S == 1 || T <= 96.
-  if (S >= 2 && T > 96 && (mask & BIT_TOK_RR2) && gz2 <= 65535u) {
+  const int tokRr = LF_BE2_ATTN_FORCE_TOK_RR;
+  if ((tokRr == 2 || (tokRr == 0 && S >= 2 && T > 96)) && (mask & BIT_TOK_RR2) && gz2 <= 65535u) {
     tokenAttention48Sm80K<2, 2><<<dim3(gx, (unsigned)H, gz2),
                                   256, tokSmemBytes<2>(), stream>>>(qkvg, qBias, bias, keyMask, out, T, H, S);
     return true;
   }
+  if (tokRr == 2) return false;
   if ((mask & BIT_TOK_RR1) && gz1 <= 65535u) {
     tokenAttention48Sm80K<1, 4><<<dim3(gx, (unsigned)H, gz1),
                                   128, tokSmemBytes<1>(), stream>>>(qkvg, qBias, bias, keyMask, out, T, H, S);

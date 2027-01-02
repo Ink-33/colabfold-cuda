@@ -5,7 +5,8 @@
 
 namespace be2_s2q80 {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && ((__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890) || \
+    (LF_BE2_S2Q_SM89 && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)))
 #define LF_BE2_S2Q_SM80_DEV 1
 static __global__ void __launch_bounds__(32) s2q80ProbeK() {}
 #else
@@ -19,6 +20,9 @@ constexpr size_t SMEM_V1 = (((size_t)2 * 128 * 64 * sizeof(half) +
 constexpr size_t SMEM_V5 = (((size_t)128 * 128 * sizeof(half) +
                              (size_t)2 * 64 * 64 * sizeof(half) +
                              (size_t)64 * 8 + 127u) / 128u) * 128u;    // 49,664 B
+constexpr size_t SMEM_V5_BM32 = (((size_t)128 * 128 * sizeof(half) +
+                                  (size_t)2 * 32 * 64 * sizeof(half) +
+                                  (size_t)32 * 8 + 127u) / 128u) * 128u;  // 41,216 B
 
 #if LF_BE2_S2Q_SM80_DEV
 
@@ -462,6 +466,203 @@ s2qPersistV5K(const half* __restrict__ xa, const half* __restrict__ w12Atom,
 #endif
 }
 
+// V5-BM32: Persistent-weight sample-looping CTA (BM=32, 128 thr, 4 warps, SMEM=41,216 B, stock W3).
+__global__ void __launch_bounds__(128, 2)
+s2qPersistV5BM32K(const half* __restrict__ xa, const half* __restrict__ w12Atom,
+                  const half* __restrict__ h12U, const half* __restrict__ h12Vb,
+                  const float2* __restrict__ atomScale, const int* __restrict__ atomTok,
+                  const int* __restrict__ atomPad, half* __restrict__ g,
+                  int S, int N, int T, int I) {
+#if LF_BE2_S2Q_SM80_DEV
+  constexpr int BM = 32, BN = 128, BK = 64;
+  constexpr int THREADS = 128, WM = 16, WN = 64, NB = 4;
+  constexpr int K_TILES = 2, CH_K = 8;
+
+  extern __shared__ __align__(16) unsigned char smemRaw[];
+  half* WsAll = reinterpret_cast<half*>(smemRaw);
+  half* AsAll = WsAll + BN * 128;
+  int2* alMeta = reinterpret_cast<int2*>(AsAll + 2 * BM * BK);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int n0 = (int)blockIdx.x * BN;
+  const int al0 = (int)blockIdx.y * BM;
+  const int wm = warp & 1, wn = warp >> 1;
+  const int gq = lane >> 2, tig = lane & 3;
+  const size_t W2 = (size_t)2 * (size_t)I;
+
+#pragma unroll
+  for (int kt = 0; kt < K_TILES; ++kt) {
+    half* Ws = WsAll + kt * BN * BK;
+#pragma unroll
+    for (int p = tid; p < BN * CH_K; p += THREADS) {
+      const int row = p >> 3, c = (p & 7) << 3;
+      cpAsync16(Ws + swz64(row, c), w12Atom + (size_t)(n0 + row) * 128u + kt * BK + c, true);
+    }
+  }
+  {
+    half* As0 = AsAll;
+#pragma unroll
+    for (int p = tid; p < BM * CH_K; p += THREADS) {
+      const int row = p >> 3, c = (p & 7) << 3;
+      const bool live = (al0 + row < N);
+      cpAsync16(As0 + swz64(row, c), xa + (size_t)(live ? (al0 + row) : 0) * 128u + c, live);
+    }
+  }
+  cpCommit();
+
+  if (tid < BM) {
+    const int al = al0 + tid;
+    if (al < N) {
+      const int live = __ldg(atomPad + al) != 0 ? 1 : 0;
+      const int cr = live ? __ldg(atomTok + al) : T;
+      alMeta[tid] = make_int2(cr, live);
+    } else {
+      alMeta[tid] = make_int2(T, 0);
+    }
+  }
+  cpWait<0>();
+  __syncthreads();
+
+  uint4 vP00 = make_uint4(0, 0, 0, 0), vP01 = make_uint4(0, 0, 0, 0);
+  uint4 vP10 = make_uint4(0, 0, 0, 0), vP11 = make_uint4(0, 0, 0, 0);
+  uint4 bP00 = make_uint4(0, 0, 0, 0), bP01 = make_uint4(0, 0, 0, 0);
+  uint4 bP10 = make_uint4(0, 0, 0, 0), bP11 = make_uint4(0, 0, 0, 0);
+  int crP0 = T, crP1 = T, lvP0 = 0, lvP1 = 0;
+  {
+    const int i0 = wm * WM + gq;
+    const int i1 = i0 + 8;
+    const int col0 = n0 + wn * WN + tig * 8;
+    const int col1 = col0 + 32;
+    const int2 am0 = alMeta[i0];
+    crP0 = am0.x; lvP0 = am0.y;
+    if (al0 + i0 < N) {
+      vP00 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (size_t)crP0 * W2 + col0));
+      bP00 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (((size_t)T + 1) + (size_t)crP0) * W2 + col0));
+      vP01 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (size_t)crP0 * W2 + col1));
+      bP01 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (((size_t)T + 1) + (size_t)crP0) * W2 + col1));
+    }
+    const int2 am1 = alMeta[i1];
+    crP1 = am1.x; lvP1 = am1.y;
+    if (al0 + i1 < N) {
+      vP10 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (size_t)crP1 * W2 + col0));
+      bP10 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (((size_t)T + 1) + (size_t)crP1) * W2 + col0));
+      vP11 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (size_t)crP1 * W2 + col1));
+      bP11 = __ldg(reinterpret_cast<const uint4*>(h12Vb + (((size_t)T + 1) + (size_t)crP1) * W2 + col1));
+    }
+  }
+
+  auto issueA = [&](int st, int sIdx, int k0) {
+    half* As = AsAll + st * BM * BK;
+    const size_t sRowBase = (size_t)sIdx * (size_t)N + (size_t)al0;
+#pragma unroll
+    for (int p = tid; p < BM * CH_K; p += THREADS) {
+      const int row = p >> 3, c = (p & 7) << 3;
+      const bool live = (al0 + row < N);
+      cpAsync16(As + swz64(row, c), xa + (live ? (sRowBase + (size_t)row) : 0u) * 128u + k0 + c, live);
+    }
+    cpCommit();
+  };
+
+  int curBuf = 0;
+#pragma unroll 1
+  for (int s = 0; s < S; ++s) {
+    float acc[8][4] = {};
+
+#pragma unroll
+    for (int kt = 0; kt < K_TILES; ++kt) {
+      const int nxtBuf = curBuf ^ 1;
+      if (kt + 1 < K_TILES) {
+        issueA(nxtBuf, s, BK);
+      } else if (s + 1 < S) {
+        issueA(nxtBuf, s + 1, 0);
+      }
+
+      const half* As = AsAll + curBuf * BM * BK;
+      const half* Ws = WsAll + kt * BN * BK;
+#pragma unroll
+      for (int kk = 0; kk < BK; kk += 16) {
+        uint32_t a[4];
+        ldsm4(a, As + swz64(wm * WM + (lane & 15), kk + (lane >> 4) * 8));
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          uint32_t b[4];
+          ldsm4(b, Ws + swz64(wn * WN + nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk + ((lane >> 3) & 1) * 8));
+          mma16816(acc[2 * nb],     a, b[0], b[1]);
+          mma16816(acc[2 * nb + 1], a, b[2], b[3]);
+        }
+      }
+
+      curBuf = nxtBuf;
+      if (kt + 1 < K_TILES) {
+        cpWait<0>();
+        __syncthreads();
+      }
+    }
+
+    const size_t sRowBase = (size_t)s * (size_t)N + (size_t)al0;
+    const size_t sTokBase = (size_t)s * (size_t)T;
+    const int col0 = n0 + wn * WN + tig * 8;
+    const int col1 = col0 + 32;
+    {
+      const int i = wm * WM + gq;
+      if (al0 + i < N) {
+        const size_t rl = sRowBase + (size_t)i;
+        const float2 sc = __ldg(atomScale + rl);
+        uint4 tv0 = vP00, tb0 = bP00, tv1 = vP01, tb1 = bP01;
+        asm volatile("" : "+r"(tv0.x), "+r"(tv0.y), "+r"(tv0.z), "+r"(tv0.w),
+                          "+r"(tb0.x), "+r"(tb0.y), "+r"(tb0.z), "+r"(tb0.w) : "r"(s));
+        const uint4 u0 = lvP0 ? __ldg(reinterpret_cast<const uint4*>(h12U + (sTokBase + (size_t)crP0) * W2 + col0))
+                              : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint2*>(g + rl * (size_t)I + col0 / 2) =
+            epilogueGroup(acc[0][0], acc[0][1], acc[1][0], acc[1][1],
+                          acc[2][0], acc[2][1], acc[3][0], acc[3][1],
+                          u0, tv0, tb0, sc);
+        asm volatile("" : "+r"(tv1.x), "+r"(tv1.y), "+r"(tv1.z), "+r"(tv1.w),
+                          "+r"(tb1.x), "+r"(tb1.y), "+r"(tb1.z), "+r"(tb1.w) : "r"(s));
+        const uint4 u1 = lvP0 ? __ldg(reinterpret_cast<const uint4*>(h12U + (sTokBase + (size_t)crP0) * W2 + col1))
+                              : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint2*>(g + rl * (size_t)I + col1 / 2) =
+            epilogueGroup(acc[4][0], acc[4][1], acc[5][0], acc[5][1],
+                          acc[6][0], acc[6][1], acc[7][0], acc[7][1],
+                          u1, tv1, tb1, sc);
+      }
+    }
+    {
+      const int i = wm * WM + gq + 8;
+      if (al0 + i < N) {
+        const size_t rl = sRowBase + (size_t)i;
+        const float2 sc = __ldg(atomScale + rl);
+        uint4 tv0 = vP10, tb0 = bP10, tv1 = vP11, tb1 = bP11;
+        asm volatile("" : "+r"(tv0.x), "+r"(tv0.y), "+r"(tv0.z), "+r"(tv0.w),
+                          "+r"(tb0.x), "+r"(tb0.y), "+r"(tb0.z), "+r"(tb0.w) : "r"(s));
+        const uint4 u0 = lvP1 ? __ldg(reinterpret_cast<const uint4*>(h12U + (sTokBase + (size_t)crP1) * W2 + col0))
+                              : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint2*>(g + rl * (size_t)I + col0 / 2) =
+            epilogueGroup(acc[0][2], acc[0][3], acc[1][2], acc[1][3],
+                          acc[2][2], acc[2][3], acc[3][2], acc[3][3],
+                          u0, tv0, tb0, sc);
+        asm volatile("" : "+r"(tv1.x), "+r"(tv1.y), "+r"(tv1.z), "+r"(tv1.w),
+                          "+r"(tb1.x), "+r"(tb1.y), "+r"(tb1.z), "+r"(tb1.w) : "r"(s));
+        const uint4 u1 = lvP1 ? __ldg(reinterpret_cast<const uint4*>(h12U + (sTokBase + (size_t)crP1) * W2 + col1))
+                              : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint2*>(g + rl * (size_t)I + col1 / 2) =
+            epilogueGroup(acc[4][2], acc[4][3], acc[5][2], acc[5][3],
+                          acc[6][2], acc[6][3], acc[7][2], acc[7][3],
+                          u1, tv1, tb1, sc);
+      }
+    }
+
+    if (s + 1 < S) {
+      cpWait<0>();
+      __syncthreads();
+    }
+  }
+#else
+  (void)xa; (void)w12Atom; (void)h12U; (void)h12Vb; (void)atomScale;
+  (void)atomTok; (void)atomPad; (void)g; (void)S; (void)N; (void)T; (void)I;
+#endif
+}
+
 Ready ready() {
   Ready out{};
   int dev = 0;
@@ -477,16 +678,24 @@ Ready ready() {
     return out;
   }
   const int cc = maj * 10 + min;
-  if (cc < 80 || cc >= 89) return out;
+  const bool ccOk = (cc >= 80 && cc < 89) || (LF_BE2_S2Q_SM89 && (cc == 89 || cc == 120));
+  if (!ccOk) return out;
+  // On CUDA 13, -arch=sm_89 reports ptxVersion=90 with binaryVersion=89 (cf. fg2rl2_tu.cu:754-757).
+  auto attrOk = [&](const cudaFuncAttributes& a) {
+    if (a.localSizeBytes != 0) return false;
+    if (cc == 89) return LF_BE2_S2Q_SM89 && a.binaryVersion == 89 && a.ptxVersion >= 89;
+    if (cc == 120) return LF_BE2_S2Q_SM89 && a.ptxVersion >= 120;
+    return a.ptxVersion >= 80 && a.ptxVersion < 89;
+  };
 
   cudaFuncAttributes p{}, pk{};
   if (cudaFuncGetAttributes(&p, s2q80ProbeK) != cudaSuccess ||
-      p.maxThreadsPerBlock != 32 || p.ptxVersion < 80 || p.ptxVersion >= 89) {
+      p.maxThreadsPerBlock != 32 || !attrOk(p)) {
     (void)cudaGetLastError();
     return out;
   }
   if (cudaFuncGetAttributes(&pk, packW12AtomFromF32K) != cudaSuccess ||
-      pk.ptxVersion < 80 || pk.ptxVersion >= 89 || pk.numRegs <= 4) {
+      !attrOk(pk) || pk.numRegs <= 4) {
     (void)cudaGetLastError();
     return out;
   }
@@ -494,7 +703,7 @@ Ready ready() {
   cudaFuncAttributes a1{};
   if ((size_t)maxOptin >= SMEM_V1 &&
       cudaFuncGetAttributes(&a1, s2qPipeV1K) == cudaSuccess &&
-      a1.ptxVersion >= 80 && a1.ptxVersion < 89 && a1.numRegs > 4 &&
+      attrOk(a1) && a1.numRegs > 4 &&
       cudaFuncSetAttribute(s2qPipeV1K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_V1) == cudaSuccess) {
     out.v1 = true;
   } else {
@@ -504,9 +713,19 @@ Ready ready() {
   cudaFuncAttributes a5{};
   if ((size_t)maxOptin >= SMEM_V5 &&
       cudaFuncGetAttributes(&a5, s2qPersistV5K) == cudaSuccess &&
-      a5.ptxVersion >= 80 && a5.ptxVersion < 89 && a5.numRegs > 4 &&
+      attrOk(a5) && a5.numRegs > 4 &&
       cudaFuncSetAttribute(s2qPersistV5K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_V5) == cudaSuccess) {
     out.v5 = true;
+  } else {
+    (void)cudaGetLastError();
+  }
+
+  cudaFuncAttributes a5_32{};
+  if ((size_t)maxOptin >= SMEM_V5_BM32 &&
+      cudaFuncGetAttributes(&a5_32, s2qPersistV5BM32K) == cudaSuccess &&
+      attrOk(a5_32) && a5_32.numRegs > 4 &&
+      cudaFuncSetAttribute(s2qPersistV5BM32K, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_V5_BM32) == cudaSuccess) {
+    out.v5_32 = true;
   } else {
     (void)cudaGetLastError();
   }
@@ -535,6 +754,13 @@ void launchV5(const half* xa, const half* w12Atom, const half* h12U, const half*
               const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
               int S, int N, int T, int I, cudaStream_t stream) {
   s2qPersistV5K<<<dim3((unsigned)(2 * I / 128), (unsigned)((N + 63) / 64)), 256, SMEM_V5, stream>>>(
+      xa, w12Atom, h12U, h12Vb, atomScale, atomTok, atomPad, g, S, N, T, I);
+}
+
+void launchV5BM32(const half* xa, const half* w12Atom, const half* h12U, const half* h12Vb,
+                  const float2* atomScale, const int* atomTok, const int* atomPad, half* g,
+                  int S, int N, int T, int I, cudaStream_t stream) {
+  s2qPersistV5BM32K<<<dim3((unsigned)(2 * I / 128), (unsigned)((N + 31) / 32)), 128, SMEM_V5_BM32, stream>>>(
       xa, w12Atom, h12U, h12Vb, atomScale, atomTok, atomPad, g, S, N, T, I);
 }
 
