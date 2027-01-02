@@ -119,7 +119,8 @@ __global__ void opmPermuteEf2HH(const half* __restrict__ P, half* __restrict__ P
 // pair[(i0 + i) j] += (X * scale + b) / max(count, 1)
 __global__ void opmAddClampedBf16HV(__nv_bfloat16* __restrict__ pair, const half* __restrict__ X,
                                     const float* __restrict__ b, const float* __restrict__ count,
-                                    int i0, int bi, int T, int C, float scale)
+                                    int i0, int bi, int T, int C, float scale,
+                                    const half* __restrict__ Pp, const half* __restrict__ W, int depth)
 #if LF_OWN(0)
 {
   const unsigned C4 = (unsigned)C >> 2;
@@ -129,8 +130,25 @@ __global__ void opmAddClampedBf16HV(__nv_bfloat16* __restrict__ pair, const half
   const size_t at = (size_t)i0 * T + ij;
   const float inv = 1.f / fmaxf(__ldg(count + at), 1.f);
   const uint2 xraw = reinterpret_cast<const uint2*>(X)[t];
-  const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.x));
-  const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.y));
+  float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.x));
+  float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xraw.y));
+  // Lt writes half X. A finite dot product can overflow before normalization.
+  // Recover only affected lanes from the same two operands, preserving finite X.
+  // Pp and X are chunk-local, unlike pair and count (which include i0).
+  auto recover = [&](float v, unsigned lane) {
+    if ((__float_as_uint(v) & 0x7fffffffu) < 0x7f800000u) return v;
+    const half* row = Pp + (size_t)ij * depth;
+    const half* col = W + 4 * c4 + lane;
+    float x = 0.f;
+    #pragma unroll 1
+    for (int k = 0; k < depth; ++k)
+      x = __fmaf_rn(__half2float(row[k]), __half2float(col[(size_t)k * C]), x);
+    return x;
+  };
+  x01.x = recover(x01.x, 0);
+  x01.y = recover(x01.y, 1);
+  x23.x = recover(x23.x, 2);
+  x23.y = recover(x23.y, 3);
   const float4 bv = __ldg(reinterpret_cast<const float4*>(b) + c4);
   const uint2 raw = reinterpret_cast<const uint2*>(pair)[at * C4 + c4];
   const float2 p01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
@@ -294,8 +312,10 @@ inline void outerProductMean(B16* pair, const B16* base, const B16* m, const flo
     }
 #endif
     opmPermuteEf2HH<<<blocks((size_t)bi * T * Hh * (Hh >> 3)), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
-    ltGemm(Pp, Fh(Bn + "output"), X, true, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);
-    opmAddClampedBf16HV<<<blocks((size_t)bi * T * (C >> 2)), 256, 0, STREAM>>>(pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scale);
+    const half* wOut = Fh(Bn + "output");
+    ltGemm(Pp, wOut, X, true, (size_t)bi * T, Hh * Hh, C, nullptr, false, 0.f);
+    opmAddClampedBf16HV<<<blocks((size_t)bi * T * (C >> 2)), 256, 0, STREAM>>>(
+        pair, X, F(Bn + "outputBias"), count, i0, bi, T, C, scale, Pp, wOut, Hh * Hh);
   }
 }
 #ifndef LF_EF2_PWA_PAIR_FUSE
