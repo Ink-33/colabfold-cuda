@@ -645,7 +645,9 @@ static int initMaskDev(int dev, cudaStream_t stream) {
     sMaskCache[dev].store(-1, std::memory_order_release);
     return 0;
   }
-  if (LF_GRIDIN16_TMA_SM12_AUTO ? (maj != 12 || min != 0 || sms != 188) : (maj != 12 || (min != 0 && min != 1) || sms < LF_GRIDIN16_TMA_SM12_MIN_SMS)) {
+  // The caller's minimum also applies when the switch is unset.
+  if (maj != 12 || (min != 0 && min != 1) || sms < LF_GRIDIN16_TMA_SM12_MIN_SMS ||
+      (LF_GRIDIN16_TMA_SM12_AUTO && (min != 0 || sms != 188))) {
     sMaskCache[dev].store(-1, std::memory_order_release);
     return 0;
   }
