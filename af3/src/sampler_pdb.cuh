@@ -4,9 +4,13 @@
 #include "common.cuh"
 #include "../../cpp/structure.h"
 #endif
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -63,6 +67,164 @@ inline char pdbChainChar(int asym, bool ownIds, const std::vector<std::string>& 
   const int idx = asym > 0 ? (asym - 1) % 62 : 0;
   return CHAINS[idx];
 }
+
+namespace sampler_pdb_detail {
+
+inline char* writeUIntRev(char* p, uint64_t v) noexcept {
+  do { *--p = (char)('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0ULL);
+  return p;
+}
+
+inline void appendIntWidth(std::string& out, int v, size_t width) {
+  char buf[24];
+  char* end = buf + sizeof(buf);
+  char* p;
+  if (v < 0) {
+    p = writeUIntRev(end, (uint64_t)(-(int64_t)v));
+    *--p = '-';
+  } else {
+    p = writeUIntRev(end, (uint64_t)v);
+  }
+  const size_t len = (size_t)(end - p);
+  if (len < width) out.append(width - len, ' ');
+  out.append(p, len);
+}
+
+inline void appendFixed3Width(std::string& out, double dv, size_t width) {
+  if (std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
+    const double scaled = std::fabs(dv) * 1000.0;
+    const double fl = std::floor(scaled);
+    const double frac = scaled - fl;
+    if (std::fabs(frac - 0.5) >= 1e-5) {
+      const uint64_t n = (uint64_t)(frac > 0.5 ? fl + 1.0 : fl);
+      const uint64_t r = n % 1000ULL;
+      char buf[32];
+      char* end = buf + sizeof(buf);
+      char* p = end;
+      *--p = (char)('0' + (r % 10ULL));
+      *--p = (char)('0' + ((r / 10ULL) % 10ULL));
+      *--p = (char)('0' + (r / 100ULL));
+      *--p = '.';
+      p = writeUIntRev(p, n / 1000ULL);
+      if (std::signbit(dv)) *--p = '-';
+      const size_t len = (size_t)(end - p);
+      if (len < width) out.append(width - len, ' ');
+      out.append(p, len);
+      return;
+    }
+  }
+  char b[64];
+  const int len = std::snprintf(b, sizeof b, "%*.3f", (int)width, dv);
+  if (len > 0) {
+    if ((size_t)len < sizeof(b)) {
+      out.append(b, (size_t)len);
+    } else {
+      std::string dyn((size_t)len + 1, '\0');
+      const int n2 = std::snprintf(&dyn[0], dyn.size(), "%*.3f", (int)width, dv);
+      if (n2 > 0) out.append(dyn.data(), std::min<size_t>((size_t)n2, dyn.size() - 1));
+    }
+  }
+}
+
+inline void appendFixed2Width(std::string& out, double dv, size_t width) {
+  if (std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
+    const double scaled = std::fabs(dv) * 100.0;
+    const double fl = std::floor(scaled);
+    const double frac = scaled - fl;
+    if (std::fabs(frac - 0.5) >= 1e-5) {
+      const uint64_t n = (uint64_t)(frac > 0.5 ? fl + 1.0 : fl);
+      const uint64_t r = n % 100ULL;
+      char buf[32];
+      char* end = buf + sizeof(buf);
+      char* p = end;
+      *--p = (char)('0' + (r % 10ULL));
+      *--p = (char)('0' + (r / 10ULL));
+      *--p = '.';
+      p = writeUIntRev(p, n / 100ULL);
+      if (std::signbit(dv)) *--p = '-';
+      const size_t len = (size_t)(end - p);
+      if (len < width) out.append(width - len, ' ');
+      out.append(p, len);
+      return;
+    }
+  }
+  char b[64];
+  const int len = std::snprintf(b, sizeof b, "%*.2f", (int)width, dv);
+  if (len > 0) {
+    if ((size_t)len < sizeof(b)) {
+      out.append(b, (size_t)len);
+    } else {
+      std::string dyn((size_t)len + 1, '\0');
+      const int n2 = std::snprintf(&dyn[0], dyn.size(), "%*.2f", (int)width, dv);
+      if (n2 > 0) out.append(dyn.data(), std::min<size_t>((size_t)n2, dyn.size() - 1));
+    }
+  }
+}
+
+}  // namespace sampler_pdb_detail
+
+// Formats the fallback (non-template.pdb) PDB body in one buffer and populates `order`.
+inline std::string formatFallbackPdb(int n, int dense, size_t live, const int* aatype, const int* names,
+                                     const int* elem, const float* mask, const int* chain, const int* resIdx,
+                                     bool ownIds, const std::vector<std::string>& chainLabels,
+                                     const std::vector<float>& x, const float* bfactors,
+                                     std::vector<size_t>& order) {
+  static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+                                "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
+  static const char* ELEM[] = {"X", "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si",
+                               "P", "S", "Cl"};
+  std::string out;
+  out.reserve(live * 82 + 4);
+  order.reserve(order.size() + live);
+  int serial = 1;
+  for (int t = 0; t < n; ++t) {
+    const char* res = aatype[t] >= 0 && aatype[t] < 20 ? RES[aatype[t]] : "UNK";
+    const char ch = pdbChainChar(chain[t], ownIds, chainLabels);
+    const int rseq = resIdx[t];
+    for (int a = 0; a < dense; ++a) {
+      const size_t i = (size_t)t * (size_t)dense + (size_t)a;
+      if (!mask[i]) continue;
+      order.push_back(i);
+      char name[5] = {0};
+      for (int k = 0; k < 4; ++k) {
+        const int c = names[i * 4 + k];
+        name[k] = c > 0 ? (char)(c + 32) : 0;
+      }
+      const size_t nlen = std::strlen(name);
+      const int z = elem[i];
+      const char* el = z >= 0 && z < 18 ? ELEM[z] : "X";
+      const size_t elLen = std::strlen(el);
+
+      out.append("ATOM  ", 6);
+      sampler_pdb_detail::appendIntWidth(out, (serial++) % 100000, 5);
+      out.push_back(' ');
+      if (nlen < 4) {
+        out.push_back(' ');
+        out.append(name, nlen);
+        out.append(3 - nlen, ' ');
+      } else {
+        out.append(name, nlen);
+      }
+      out.push_back(' ');
+      out.append(res, 3);
+      out.push_back(' ');
+      out.push_back(ch);
+      sampler_pdb_detail::appendIntWidth(out, rseq, 4);
+      out.append("    ", 4);
+      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3], 8);
+      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3 + 1], 8);
+      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3 + 2], 8);
+      out.append("  1.00", 6);
+      sampler_pdb_detail::appendFixed2Width(out, (double)(bfactors ? bfactors[i] : 0.0f), 6);
+      out.append("          ", 10);
+      if (elLen < 2) out.push_back(' ');
+      out.append(el, elLen);
+      out.push_back('\n');
+    }
+  }
+  out.append("END\n", 4);
+  return out;
+}
 #ifndef LF_SAMPLER_PDB_HELPERS_ONLY
 // Returns the dense slot of every ATOM/HETATM record, in file order.
 inline std::vector<size_t> writePdb(const std::string& path, const std::vector<float>& x, const float* bfactors = nullptr) {
@@ -97,10 +259,6 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
     closeOut(f, path);
     return order;
   }
-  static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
-                                "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
-  static const char* ELEM[] = {"X", "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si",
-                               "P", "S", "Cl"};
   int n = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
   const int* aatype = M.i("batch.aatype"); const int* names = M.i("batch.refAtomNameChars");
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
@@ -111,10 +269,8 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   // positional letters - pdb.js's, not A again at 27)
   bool ownIds = !chainNames().empty();
   for (auto& id : chainNames()) ownIds &= id.size() == 1;
-  auto chainChar = [&](int asym) { return pdbChainChar(asym, ownIds, chainNames()); };
   FILE* f = openOut(path, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
-  int serial = 1;
   // (PDB's fields: a serial of five digits and a chain of one letter - past 99,999 atoms the serial wraps, as the
   // chain letter already does past 26 chains, so the columns stay where every reader looks; mmCIF holds either)
   size_t live = 0; int chains = 0;
@@ -123,20 +279,9 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   if (live > 99999 || chains > 26)
     fprintf(stderr, "%s: %zu atoms in %d chains is past PDB's serials or chain letters (they wrap) - --out=<name>.cif keeps them\n",
             path.c_str(), live, chains);
-  for (int t = 0; t < n; ++t) for (int a = 0; a < dense; ++a) {
-    size_t i = (size_t)t * dense + a;
-    if (!mask[i]) continue;
-    order.push_back(i);
-    char name[5] = {0};
-    for (int k = 0; k < 4; ++k) { int c = names[i * 4 + k]; name[k] = c > 0 ? (char)(c + 32) : 0; }
-    int z = elem[i]; const char* el = z >= 0 && z < 18 ? ELEM[z] : "X";
-    const char* res = aatype[t] >= 0 && aatype[t] < 20 ? RES[aatype[t]] : "UNK";
-    fprintf(f, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n", serial++ % 100000,
-            strlen(name) < 4 ? (std::string(" ") + name).c_str() : name, res,
-            chainChar(chain[t]),     // (pdb.js's: not A again at 27)
-            resIdx[t], x[i * 3], x[i * 3 + 1], x[i * 3 + 2], 1.0, bfactors ? bfactors[i] : 0.0, el);
-  }
-  fprintf(f, "END\n");
+  const std::string out = formatFallbackPdb(n, dense, live, aatype, names, elem, mask, chain, resIdx,
+                                            ownIds, chainNames(), x, bfactors, order);
+  fwrite(out.data(), 1, out.size(), f);
   closeOut(f, path);
   return order;
 }
