@@ -102,7 +102,8 @@ inline void triangleBlockedHalf(float* pair, const float* mask, int L, int C, co
   if (!dst) dst = pair;
   int np = (L + 7) / 8 * 8; size_t cs = (size_t)np * np;
   const float one = 1.f, zero = 0.f;
-  size_t per = std::max<size_t>(32, chunk / (4 * C));
+  // The largest rectangle is the padded square. A fixed chunk can dwarf it on a short input.
+  const size_t per = std::max<size_t>(32, std::min(cs, chunk / (4 * C)));
   float* m = scratch<float>("trib.mask", per);
   half* ln = scratch<half>("trib.ln", per * C); half* pgOut = scratch<half>("trib.pg", per * 2 * C);
   auto operands = [&](const TriRect2& r, half* out, const half* wt, const float* bias) {
