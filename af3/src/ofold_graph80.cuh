@@ -48,6 +48,7 @@
 #include <numeric>
 #include <string>
 #include <vector>
+#include "ofold_host.h"
 
 namespace ofo {
 namespace graph80 {
@@ -1833,8 +1834,16 @@ struct ConfTextCache {
   std::vector<double> maxContact;
   std::vector<std::string> chainIds;
   int nc = 0;
+#if LF_OFOLD_FAST_HOST
+  host::ConfFastMeta fastMeta;
+#endif
 
   void build(const Host& h, const OfoldOut& o) {
+#if LF_OFOLD_FAST_HOST
+    host::buildConfTextCacheFast(
+        *this, fastMeta, h, o,
+        [](const std::vector<float>& m, const std::vector<int>& ord) { return ofoldMatrixText(m, ord); });
+#else
     const int T = h.T;
     order.clear();
     order.reserve(T);
@@ -1865,6 +1874,7 @@ struct ConfTextCache {
         if (!(m >= v)) { m = v; maxContact[(size_t)b * (size_t)nc + (size_t)a] = v; }
       }
     }
+#endif
   }
 };
 
@@ -1873,6 +1883,13 @@ inline void writeOfoldConfidencesCached(
     const std::string& pdbPath, const Host& h, const OfoldOut& o, const OfoldScores& r,
     const ConfTextCache& tc) {
   const std::string stem = stemOf(pdbPath);
+#if LF_OFOLD_FAST_HOST
+  host::writeOfoldConfidencesCachedFast(
+      stem, h, o, r, tc, tc.fastMeta,
+      [](const std::vector<float>& m, const std::vector<int>& ord) { return ofoldMatrixText(m, ord); },
+      [](const std::string& p) { return openOut(p, "w"); },
+      [](FILE* f, const std::string& p) { closeOut(f, p); });
+#else
   const int T = h.T;
 
   const auto paeText = ofoldMatrixText(r.pae, tc.order);
@@ -1953,6 +1970,7 @@ inline void writeOfoldConfidencesCached(
   f = openOut(stem + "_summary_confidences.json", "w");
   fwrite(s.data(), 1, s.size(), f);
   closeOut(f, stem + "_summary_confidences.json");
+#endif
 }
 
 }  // namespace graph80
