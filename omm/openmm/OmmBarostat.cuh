@@ -208,7 +208,7 @@ public:
         CommonApplyMonteCarloBarostatKernel::saveCoordinates(context); savedOrder = cu.getAtomIndex();
         ContextSelector selector(cu);   // (popped on return and on an exception)
         const size_t bytes = 3 * (size_t)cu.getPaddedNumAtoms() * sizeof(long long);
-        if (bytes != savedBytes) { if (savedForce) CK(cudaFree(savedForce)); CK(cudaMalloc(&savedForce, bytes)); savedBytes = bytes; }
+        if (bytes != savedBytes) { if (savedForce) { void* old = savedForce; savedForce = nullptr; savedBytes = 0; CK(cudaFree(old)); } CK(cudaMalloc(&savedForce, bytes)); savedBytes = bytes; }
         CK(cudaMemcpyAsync(savedForce, (const void*)cu.getLongForceBuffer().getDevicePointer(), bytes, cudaMemcpyDeviceToDevice, (cudaStream_t)cu.getCurrentStream()));
         OmmShared& sh = sharedState(); sh.baroForcesOk = sh.evalsSinceStep > 0;
     }
