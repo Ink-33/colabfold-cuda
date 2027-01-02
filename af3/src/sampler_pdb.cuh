@@ -6,6 +6,7 @@
 #endif
 #include <algorithm>
 #include <cctype>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -90,8 +91,8 @@ inline void appendIntWidth(std::string& out, int v, size_t width) {
   out.append(p, len);
 }
 
-inline void appendFixed3Width(std::string& out, double dv, size_t width) {
-  if (std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
+inline void appendFixed3Width(std::string& out, double dv, size_t width, bool fastRound = true) {
+  if (fastRound && std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
     const double scaled = std::fabs(dv) * 1000.0;
     const double fl = std::floor(scaled);
     const double frac = scaled - fl;
@@ -126,8 +127,8 @@ inline void appendFixed3Width(std::string& out, double dv, size_t width) {
   }
 }
 
-inline void appendFixed2Width(std::string& out, double dv, size_t width) {
-  if (std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
+inline void appendFixed2Width(std::string& out, double dv, size_t width, bool fastRound = true) {
+  if (fastRound && std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
     const double scaled = std::fabs(dv) * 100.0;
     const double fl = std::floor(scaled);
     const double frac = scaled - fl;
@@ -176,6 +177,7 @@ inline std::string formatFallbackPdb(int n, int dense, size_t live, const int* a
   std::string out;
   out.reserve(live * 82 + 4);
   order.reserve(order.size() + live);
+  const bool fastRound = (std::fegetround() == FE_TONEAREST);
   int serial = 1;
   for (int t = 0; t < n; ++t) {
     const char* res = aatype[t] >= 0 && aatype[t] < 20 ? RES[aatype[t]] : "UNK";
@@ -211,11 +213,11 @@ inline std::string formatFallbackPdb(int n, int dense, size_t live, const int* a
       out.push_back(ch);
       sampler_pdb_detail::appendIntWidth(out, rseq, 4);
       out.append("    ", 4);
-      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3], 8);
-      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3 + 1], 8);
-      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3 + 2], 8);
+      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3], 8, fastRound);
+      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3 + 1], 8, fastRound);
+      sampler_pdb_detail::appendFixed3Width(out, (double)x[i * 3 + 2], 8, fastRound);
       out.append("  1.00", 6);
-      sampler_pdb_detail::appendFixed2Width(out, (double)(bfactors ? bfactors[i] : 0.0f), 6);
+      sampler_pdb_detail::appendFixed2Width(out, (double)(bfactors ? bfactors[i] : 0.0f), 6, fastRound);
       out.append("          ", 10);
       if (elLen < 2) out.push_back(' ');
       out.append(el, elLen);

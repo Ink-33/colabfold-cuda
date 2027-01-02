@@ -11,16 +11,15 @@
 #include <string>
 #include <vector>
 
-static std::string refFormatFallbackPdb(int n, int dense, const int* aatype, const int* names, const int* elem,
-                                        const float* mask, const int* chain, const int* resIdx, bool ownIds,
-                                        const std::vector<std::string>& chainLabels, const std::vector<float>& x,
-                                        const float* bfactors, std::vector<size_t>& order) {
+static void refWriteFallbackPdbToFile(FILE* f, int n, int dense, const int* aatype, const int* names,
+                                      const int* elem, const float* mask, const int* chain, const int* resIdx,
+                                      bool ownIds, const std::vector<std::string>& chainLabels,
+                                      const std::vector<float>& x, const float* bfactors,
+                                      std::vector<size_t>& order) {
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
                                 "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
   static const char* ELEM[] = {"X", "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si",
                                "P", "S", "Cl"};
-  FILE* f = std::tmpfile();
-  if (!f) std::abort();
   int serial = 1;
   for (int t = 0; t < n; ++t) {
     for (int a = 0; a < dense; ++a) {
@@ -42,6 +41,16 @@ static std::string refFormatFallbackPdb(int n, int dense, const int* aatype, con
     }
   }
   std::fprintf(f, "END\n");
+}
+
+static std::string refFormatFallbackPdb(int n, int dense, const int* aatype, const int* names, const int* elem,
+                                        const float* mask, const int* chain, const int* resIdx, bool ownIds,
+                                        const std::vector<std::string>& chainLabels, const std::vector<float>& x,
+                                        const float* bfactors, std::vector<size_t>& order) {
+  FILE* f = std::tmpfile();
+  if (!f) std::abort();
+  refWriteFallbackPdbToFile(f, n, dense, aatype, names, elem, mask, chain, resIdx, ownIds, chainLabels, x, bfactors,
+                            order);
   std::rewind(f);
   std::string out;
   char buf[4096];
@@ -198,6 +207,25 @@ int main(int argc, char** argv) {
       ++failures;
     }
 
+    // Verify non-default rounding mode (FE_UPWARD) falls back cleanly to snprintf parity
+    {
+      const int prevRound = std::fegetround();
+      if (std::fesetround(FE_UPWARD) == 0) {
+        const std::vector<int> raa = {0}, rch = {1}, rri = {1}, rnm = {'C' - 32, 'A' - 32, 0, 0}, rel = {6};
+        const std::vector<float> rm = {1.0f}, rx = {1.2341f, -1.2341f, 0.0001f}, rbf = {1.2341f};
+        refOrd.clear(); gotOrd.clear();
+        const std::string rr = refFormatFallbackPdb(1, 1, raa.data(), rnm.data(), rel.data(), rm.data(),
+                                                    rch.data(), rri.data(), false, noNames, rx, rbf.data(), refOrd);
+        const std::string rg = formatFallbackPdb(1, 1, 1, raa.data(), rnm.data(), rel.data(), rm.data(),
+                                                 rch.data(), rri.data(), false, noNames, rx, rbf.data(), gotOrd);
+        std::fesetround(prevRound);
+        if (rg != rr || gotOrd != refOrd) {
+          std::fprintf(stderr, "FAIL formatFallbackPdb FE_UPWARD rounding mismatch\n");
+          ++failures;
+        }
+      }
+    }
+
     // Verify 100,000+ serial wrapping
     {
       const int wn = 5000, wd = 21;  // 105,000 live atoms -> wraps 100,000
@@ -240,24 +268,33 @@ int main(int argc, char** argv) {
     }
     const std::vector<std::string> noNames;
     const int reps = 50;
-    size_t rBytes = 0, gBytes = 0;
+    size_t rCount = 0, gCount = 0;
     auto t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < reps; ++r) {
+      FILE* f = std::tmpfile();
+      if (!f) std::abort();
       std::vector<size_t> ord;
-      rBytes += refFormatFallbackPdb(bn, bd, baa.data(), bnm.data(), bel.data(), bm.data(),
-                                     bch.data(), bri.data(), false, noNames, bx, bbf.data(), ord).size();
+      refWriteFallbackPdbToFile(f, bn, bd, baa.data(), bnm.data(), bel.data(), bm.data(),
+                                bch.data(), bri.data(), false, noNames, bx, bbf.data(), ord);
+      rCount += ord.size();
+      std::fclose(f);
     }
     auto t1 = std::chrono::steady_clock::now();
     for (int r = 0; r < reps; ++r) {
+      FILE* f = std::tmpfile();
+      if (!f) std::abort();
       std::vector<size_t> ord;
-      gBytes += formatFallbackPdb(bn, bd, blive, baa.data(), bnm.data(), bel.data(), bm.data(),
-                                  bch.data(), bri.data(), false, noNames, bx, bbf.data(), ord).size();
+      const std::string s = formatFallbackPdb(bn, bd, blive, baa.data(), bnm.data(), bel.data(), bm.data(),
+                                              bch.data(), bri.data(), false, noNames, bx, bbf.data(), ord);
+      if (std::fwrite(s.data(), 1, s.size(), f) != s.size()) std::abort();
+      gCount += ord.size();
+      std::fclose(f);
     }
     auto t2 = std::chrono::steady_clock::now();
-    if (rBytes != gBytes) std::abort();
+    if (rCount != gCount) std::abort();
     const double refMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double gotMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
-    std::printf("BENCH formatFallbackPdb(10000 atoms x %d): baseline=%.2f ms, opt=%.2f ms, speedup=%.2fx\n",
+    std::printf("BENCH writeFallbackPdb(10000 atoms x %d, equivalent tmpfile I/O): baseline=%.2f ms, opt=%.2f ms, speedup=%.2fx\n",
                 reps, refMs, gotMs, refMs / gotMs);
   }
 
