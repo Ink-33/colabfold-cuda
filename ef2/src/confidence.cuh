@@ -10,6 +10,7 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "trunk.cuh"
+#include "pae_min.cuh"
 #include "sampler.cuh"                 // (OutputFeatures)
 #include "../../af3/src/confidence_output.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
@@ -1156,11 +1157,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     fprintf(f, "], ");
   }
   {
-    std::vector<double> mn((size_t)nc * nc, INFINITY);
-    for (int i = 0; i < T; ++i) for (int j = 0; j < T; ++j) {
-      double& m = mn[(size_t)chainOf[i] * nc + chainOf[j]];
-      if (frame[i]) m = std::min(m, (double)conf.pae[(size_t)i * T + j]);
-    }
+    const auto mn = ef2_output::chainPairPaeMin(conf.pae.data(), T, nc, chainOf, frame);
     fprintf(f, "\"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {
       fprintf(f, "%s[", a ? ", " : "");
