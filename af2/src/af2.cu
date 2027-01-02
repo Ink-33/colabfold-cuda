@@ -108,6 +108,7 @@ inline FILE* processErr() { return stderr; }
 #include "../../af3/src/profile.cuh"
 #include "../../cpp/featurise/af2_weights.h"   // the weight walk: af3-any-model's checkpoint read as published
 #include "af2_pdb.h"
+#include "af2_post.h"
 // a chain's PDB letter, the page's (shared/af3/structure/pdb.js): upper case, lower case, then digits - it was 'A' + at
 // most 25, so a 27th chain on wrote as Z beside the 26th and every reader merged them (45 copies of 6MRR: 26 chains)
 inline char pdbChain(int k) {
@@ -404,9 +405,11 @@ static int writeConfidences(const std::string& pdb, const float* pair, int L, co
                      double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
   std::string stem = pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
   size_t pairs = (size_t)L * L;
+#if !LF_AF2_FAST_POST
   std::vector<float> centres(64);
   for (int b = 0; b < 63; ++b) centres[b] = b * (31.f / 62) + 31.f / 124;
   centres[63] = centres[62] + 31.f / 62;
+#endif
   std::vector<float> contact;
   if (M.has("w/distogram_head/half_logits/weights") && AF2_TIGHT) {
     contact = contactsChunked(pair, L);
@@ -427,6 +430,13 @@ static int writeConfidences(const std::string& pdb, const float* pair, int L, co
     if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); return 1; }
     distogramChunked(pair, L, stem + "_distogram.npy");
   }
+#if LF_AF2_FAST_POST
+  af2_post::writeConfidenceFiles(
+      pdb, stem, L, mask37, aatype.data(), asym.data(), ri.data(), firstAsym,
+      plddt.data(), contact, pae, ptm, iptm, mean, cs, chainLayout, pdbChain,
+      [](const std::string& path) { return openOut(path, "w"); },
+      [](FILE* fp, const std::string& path) { closeOut(fp, path); });
+#else
   auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
   auto matrix = [&](FILE* f, const std::vector<float>& m) {
     std::string j; appendMatrix2(j, m.data(), L); fwrite(j.data(), 1, j.size(), f);
@@ -489,6 +499,7 @@ static int writeConfidences(const std::string& pdb, const float* pair, int L, co
   fprintf(f, "\"ptm\": %.4f, \"iptm\": %s, \"mean_plddt\": %.2f}\n", ptm,
           std::isfinite(iptm) ? std::to_string(iptm).c_str() : "null", mean);
   closeOut(f, stem + "_summary_confidences.json");
+#endif
   return 0;
 }
 
@@ -672,6 +683,9 @@ static LF_TLS bool RAW_CONFIDENCES = false;
 static LF_TLS bool saveEmbeddings = false, embeddingsOnly = false;
 static LF_TLS double TOLERANCE = 0;
 static double caPairChange(const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& mask, int L) {
+#if LF_AF2_FAST_POST
+  return af2_post::caPairChange(a.data(), b.data(), mask.data(), L);
+#else
   double sum = 0, weights = 0;
   for (int i = 0; i < L; ++i)
     for (int j = 0; j < L; ++j) {
@@ -687,6 +701,7 @@ static double caPairChange(const std::vector<float>& a, const std::vector<float>
       sum += d * d * w; weights += w;
     }
   return std::sqrt(sum / weights + 1e-8);
+#endif
 }
 
 // one input, already loaded: the passes, the heads and the PDB. warm: the embedder, ONE block of
@@ -2103,6 +2118,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
     fwrite(logits.data(), 4, logits.size(), lf);
     closeOut(lf, stem + "_pae_logits.f32");
+#if LF_AF2_FAST_POST
+    af2_post::writeRawConfidencesFile(
+        stem + "_raw_confidences.json", plddt.data(), L, pae.data(), pairs, ptm, iptm,
+        [](const std::string& path) { return openOut(path, "w"); },
+        [](FILE* fp, const std::string& path) { closeOut(fp, path); });
+#else
     std::string j = "{\"plddt\": [";
     char b[48];
     for (int i = 0; i < L; ++i) { snprintf(b, sizeof b, "%s%.9g", i ? ", " : "", plddt[i]); j += b; }
@@ -2115,6 +2136,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     FILE* jf = openOut(stem + "_raw_confidences.json", "w");
     fwrite(j.data(), 1, j.size(), jf);
     closeOut(jf, stem + "_raw_confidences.json");
+#endif
   }
   double mean = 0; for (float v : plddt) mean += v; mean /= L;
   // the PDB
