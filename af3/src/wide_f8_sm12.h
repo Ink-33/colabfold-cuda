@@ -2,11 +2,11 @@
 // Match LF_WIDE_F8L128_SM12's width bits: 1 Protenix-2, 2 OpenDDE, 4 OpenDDE-v2.
 // Include before the local defaults in BOTH device units and their host callers.
 #pragma once
-// A default promoted on an RTX PRO 6000 does not qualify a 5090.
+// A default promoted on an RTX PRO 6000 does not qualify a 5090, whose 32 GB give other chunk sizes: bits of its own.
 // An explicit mask requests the measured paths on both cards.
 #ifndef LF_WIDE_F8_MODELS_SM12
 #define LF_WIDE_F8_MODELS_SM12 3   // FoldBench on RTX PRO 6000: Protenix-2 round R38, seeds 704 to 709, OpenDDE round R37, 692 to 697
-#define LF_WIDE_F8_5090_BITS 0
+#define LF_WIDE_F8_5090_BITS 2   // FoldBench on RTX 5090: OpenDDE round R40, seeds 764 to 769. Protenix-2 has no round there.
 #else
 #define LF_WIDE_F8_5090_BITS (LF_WIDE_F8_MODELS_SM12 & 3)
 #endif
