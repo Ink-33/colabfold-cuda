@@ -47,7 +47,11 @@ inline bool ensureReady() {
 }
 
 #if LF_DT_F16_UP_SM12
-inline bool ensureReadyUp() {
+inline bool ensureReadyUp(int& sms) {
+#if !LF_DT_F16_UP_SM12_AUTO
+  sms = tri90::smCount();
+  if (sms < LF_DT_F16_SM12_MIN_SMS) return false;
+#endif
   static std::atomic<int> sDevUpState[64]{};
   if (!upRuntimeOn()) return false;
   int dev = 0;
@@ -66,15 +70,20 @@ inline bool ensureReadyUp() {
       (void)cudaGetLastError();
       return false;
     }
-    const bool eligible = prop.major == 12 && prop.minor == 0 && prop.multiProcessorCount == 188 &&
+    const bool eligible = prop.major == 12 && prop.minor == 0 &&
+                          (prop.multiProcessorCount == 170 || prop.multiProcessorCount == 188) &&
                           prop.sharedMemPerBlockOptin >= 49712u;
-    st = eligible && readyUp() ? 1 : -1;
+    // Cache this device's SM count for the tile check, too.
+    st = eligible && readyUp() ? prop.multiProcessorCount : -1;
 #else
     st = readyUp() ? 1 : -1;
 #endif
     sDevUpState[dev].store(st, std::memory_order_release);
   }
-  return st == 1;
+#if LF_DT_F16_UP_SM12_AUTO
+  sms = st;
+#endif
+  return st > 0;
 }
 #endif
 
@@ -204,8 +213,8 @@ inline bool runUpSwiglu(const half* X, const std::string& wName, half* Y, size_t
       rows > (size_t)INT_MAX / (size_t)std::max(2 * K, I) ||
       lenW(wName) != (size_t)K * (size_t)(mult * I))
     return false;
-  const int sms = LF_DT_F16_UP_SM12_AUTO ? 188 : tri90::smCount();
-  if (sms < LF_DT_F16_SM12_MIN_SMS || !ensureReadyUp()) return false;
+  int sms = 0;
+  if (!ensureReadyUp(sms) || sms < LF_DT_F16_SM12_MIN_SMS) return false;
   const int minTiles = up3 ? (((int)rows + 95) / 96) * (I / 32)
                            : (((int)rows + 63) / 64) * (I / 64);
   if (minTiles < (sms * 2) / 3) return false;

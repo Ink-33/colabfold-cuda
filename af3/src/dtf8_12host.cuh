@@ -33,7 +33,8 @@ inline int ensureMask() {
       (void)cudaGetLastError();
       return 0;
     }
-    const bool eligible = prop.major == 12 && prop.minor == 0 && prop.multiProcessorCount == 188 &&
+    const bool eligible = prop.major == 12 && prop.minor == 0 &&
+                          (prop.multiProcessorCount == 170 || prop.multiProcessorCount == 188) &&
                           prop.sharedMemPerBlockOptin >= 49712u;
 #else
     const bool eligible = (ccOf() == 120 || ccOf() == 121) && fitsSmem(49712u);

@@ -21,7 +21,7 @@ namespace dtf16_12 { inline constexpr bool wide192Auto = false; }
 #error "LF_DT_F16_WIDE192_SM12 must be 0 or 1"
 #endif
 #ifndef LF_DT_F16_UP_SM12
-#define LF_DT_F16_UP_SM12 1  // 1: native sm_120a TMA FP16-F32 fused 2-way & 3-way SwiGLU; implicit auto: 188-SM sm_120 up3 rows>=1000
+#define LF_DT_F16_UP_SM12 1  // 1: native sm_120a TMA FP16-F32 fused 2-way & 3-way SwiGLU; implicit auto: 170- or 188-SM sm_120 up3 rows>=1000
 #define LF_DT_F16_UP_SM12_AUTO 1
 #else
 #define LF_DT_F16_UP_SM12_AUTO 0
