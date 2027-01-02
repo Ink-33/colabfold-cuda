@@ -661,6 +661,10 @@ T90_DEVI void ln_regs8_p8_fast(uint32_t (&fe)[KS / 2][4], const float* sG, const
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const int k0 = 32 * k + 16 * h + 2 * q;
+#if !LF_EF2_LN_EXACT
+      const float2 g0 = lds64f(smem_u32(sG) + 4u * k0),       c0 = lds64f(smem_u32(sB) + 4u * k0);
+      const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
+#endif
       const uint32_t u0 = fe[k][2 * h], u1 = fe[k][2 * h + 1];
       const float2 a0 = e4f2(__byte_perm(u0, 0u, 0x0020u)), a1 = e4f2(__byte_perm(u1, 0u, 0x0020u));
       const float2 b0 = e4f2(__byte_perm(u0, 0u, 0x0031u)), b1 = e4f2(__byte_perm(u1, 0u, 0x0031u));
@@ -675,8 +679,6 @@ T90_DEVI void ln_regs8_p8_fast(uint32_t (&fe)[KS / 2][4], const float* sG, const
       fe[k][2 * h]     = __shfl_sync(0xffffffffu, loHalf ? ev : peer, dst3);
       fe[k][2 * h + 1] = __shfl_sync(0xffffffffu, loHalf ? peer : od, dst3);
 #else
-      const float2 g0 = lds64f(smem_u32(sG) + 4u * k0),       c0 = lds64f(smem_u32(sB) + 4u * k0);
-      const float2 g1 = lds64f(smem_u32(sG) + 4u * k0 + 32u), c1 = lds64f(smem_u32(sB) + 4u * k0 + 32u);
       const uint32_t ev = cvt_e4m3x2_f32_i(fmaf((a0.x - mA) * rA, g0.x, actScale * c0.x), fmaf((a0.y - mA) * rA, g0.y, actScale * c0.y)) |
                          (cvt_e4m3x2_f32_i(fmaf((a1.x - mA) * rA, g1.x, actScale * c1.x), fmaf((a1.y - mA) * rA, g1.y, actScale * c1.y)) << 16);
       const uint32_t od = cvt_e4m3x2_f32_i(fmaf((b0.x - mB) * rB, g0.x, actScale * c0.x), fmaf((b0.y - mB) * rB, g0.y, actScale * c0.y)) |
