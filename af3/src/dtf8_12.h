@@ -7,7 +7,10 @@
 // Runtime env toggling requires explicit -DLF_DT_F8_SM12_TEST_ENV=1 (default 0: zero getenv()).
 #pragma once
 #ifndef LF_DT_F8_SM12
-#define LF_DT_F8_SM12 0
+#define LF_DT_F8_SM12 1
+#define LF_DT_F8_SM12_AUTO 1
+#else
+#define LF_DT_F8_SM12_AUTO 0
 #endif
 #if LF_DT_F8_SM12 != 0 && LF_DT_F8_SM12 != 1
 #error "LF_DT_F8_SM12 must be 0 or 1"

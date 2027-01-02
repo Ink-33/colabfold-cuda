@@ -25,7 +25,7 @@ inline int ensureMask() {
   }
   if (state < 0) {
     if (capturingNow()) return 0;
-    if ((ccOf() != 120 && ccOf() != 121) || !fitsSmem(49712u)) {
+    if ((LF_DT_F8_SM12_AUTO ? (ccOf() != 120 || tri90::smCount() != 188) : (ccOf() != 120 && ccOf() != 121)) || !fitsSmem(49712u)) {
       state = 0;
     } else {
       state = (ready() ? 1 : 0) | (readyUp() ? 2 : 0);
@@ -36,7 +36,7 @@ inline int ensureMask() {
 
 // Replaces contiguous fp8GemmTN(outN, rows, inK, alpha, W, inK, 0, X, inK, 0, Y, outN, 0, 1, CUDA_R_16F).
 inline bool runGemm(const uint8_t* X, const uint8_t* W, half* Y, size_t rows, int inK, int outN, float alpha) {
-  if ((ensureMask() & 1) == 0) return false;
+  if ((LF_DT_F8_SM12_AUTO && rows < 1000) || (ensureMask() & 1) == 0) return false;
   if (!X || !W || !Y || rows == 0 || inK < 64 || (inK & 63) != 0 || outN <= 0 || (outN & 15) != 0 ||
       rows > (size_t)INT_MAX || ((((uintptr_t)X | (uintptr_t)W | (uintptr_t)Y) & 15u) != 0))
     return false;
@@ -54,7 +54,7 @@ inline const half* tryWh(const std::string& wName) {
 //        + swigluK<__half, up3, 1536, true>(wide, gated, krows, 1536, 0, downScale).
 inline bool runUpSwiglu(const uint8_t* X, const std::string& w1Name, uint8_t* G8, size_t rows, int C, int I,
                         bool up3, float inScale, float downScale) {
-  if ((ensureMask() & 2) == 0) return false;
+  if ((LF_DT_F8_SM12_AUTO && rows < 1000) || (ensureMask() & 2) == 0) return false;
   if (!X || !G8 || rows == 0 || C < 64 || (C & 63) != 0 || I < 64 || (I & 63) != 0 ||
       rows > (size_t)INT_MAX || ((((uintptr_t)X | (uintptr_t)G8) & 15u) != 0))
     return false;
