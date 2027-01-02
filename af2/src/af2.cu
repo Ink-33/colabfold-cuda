@@ -108,7 +108,7 @@ inline FILE* processErr() { return stderr; }
 #include "../../af3/src/profile.cuh"
 #include "../../cpp/featurise/af2_weights.h"   // the weight walk: af3-any-model's checkpoint read as published
 #include "af2_pdb.h"
-#include "af2_post.h"
+#include "af2_post.cuh"
 // a chain's PDB letter, the page's (shared/af3/structure/pdb.js): upper case, lower case, then digits - it was 'A' + at
 // most 25, so a 27th chain on wrote as Z beside the 26th and every reader merged them (45 copies of 6MRR: 26 chains)
 inline char pdbChain(int k) {

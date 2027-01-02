@@ -13,7 +13,7 @@
 #include "../../cpp/featurise/standalone_api.h"
 #include "sampler_pdb.cuh"
 #include "../../cpp/af3/src/scores.cuh"
-#include "ofold_host.h"
+#include "ofold_host.cuh"
 
 namespace ofo {
 

@@ -48,7 +48,7 @@
 #include <numeric>
 #include <string>
 #include <vector>
-#include "ofold_host.h"
+#include "ofold_host.cuh"
 
 namespace ofo {
 namespace graph80 {

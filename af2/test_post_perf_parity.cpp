@@ -1,8 +1,8 @@
-// Standalone 0-ULP / byte-for-byte parity & 7-round interleaved ABBA benchmark for af2/src/af2_post.h.
+// Standalone 0-ULP / byte-for-byte parity & 7-round interleaved ABBA benchmark for af2/src/af2_post.cuh.
 // Compile & run:
 //   c++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror -I. af2/test_post_perf_parity.cpp -o /tmp/af2_post_build_test && /tmp/af2_post_build_test
 
-#include "af2/src/af2_post.h"
+#include "af2/src/af2_post.cuh"
 
 #include <algorithm>
 #include <chrono>

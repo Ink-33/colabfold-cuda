@@ -1,8 +1,8 @@
-// Standalone CPU parity & 7-round ABBA benchmark test for af3/src/ofold_host.h:
+// Standalone CPU parity & 7-round ABBA benchmark test for af3/src/ofold_host.cuh:
 //   c++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror -pthread -I. af3/test_ofold_host_perf_parity.cpp -o /tmp/ofold_host_build_test && /tmp/ofold_host_build_test
 #undef NDEBUG
 
-#include "af3/src/ofold_host.h"
+#include "af3/src/ofold_host.cuh"
 
 #include <algorithm>
 #include <cassert>
